@@ -37,9 +37,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
     const pool = new pg.Pool({
       connectionString: url,
       max: Number(process.env.PG_POOL_MAX) || 10,
-      connectionTimeoutMillis: 10000,
+      connectionTimeoutMillis: 25000,
       idleTimeoutMillis: 60000,
-      statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 15000),
+      statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 20000),
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000
     });
@@ -48,8 +48,9 @@ export async function openDatabase({ url = process.env.DATABASE_URL, path = proc
       for (let attempt = 0; ; attempt++) {
         try { return await pool.connect(); }
         catch (error) {
-          if (!['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ETIMEDOUT'].includes(error.code) || attempt >= 2) throw Object.assign(error, { status: 503, message: 'Database connection unavailable. Please try again shortly.' });
-          await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 200));
+          const transient = ['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ETIMEDOUT'].includes(error.code) || /timeout/i.test(error.message || '');
+          if (!transient || attempt >= 2) throw Object.assign(error, { status: 503, message: 'Database connection unavailable. Please try again shortly.' });
+          await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 300));
         }
       }
     };

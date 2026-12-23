@@ -3,12 +3,8 @@ import { createServer } from 'node:http';
 // A tiny HTTP endpoint on 127.0.0.1 that lets the SmartPrint Printers page, opened on the shop PC,
 // read this PC's real printers and link this connector with one click: the device key goes straight
 // from the dashboard to the connector, so the owner never copies a key or a command.
-export const BRIDGE_PORT = Number(process.env.SMARTPRINT_BRIDGE_PORT) || 17631;
-export const DEFAULT_TRUSTED_ORIGINS = [
-  'https://smartprint.onrender.com',
-  'https://smartprint-2-0.onrender.com',
-  'https://smartprint-ieks.onrender.com'
-];
+export const BRIDGE_PORT = Number(process.env.SMARTPRINT_BRIDGE_PORT) || 17632;
+export const DEFAULT_TRUSTED_ORIGINS = [];
 
 const originOf = value => { try { return new URL(value).origin; } catch { return ''; } };
 

@@ -2,7 +2,7 @@ import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
 import { swrLoad, invalidatePrefix } from './cache.js';
 
-const CONNECTOR_ORIGINS = ['http://127.0.0.1:17631', 'http://localhost:17631'];
+const CONNECTOR_ORIGINS = ['http://127.0.0.1:17632', 'http://localhost:17632'];
 let preferredConnector = { origin: CONNECTOR_ORIGINS[0], useAddressSpace: true };
 let lastFetchRef = null;
 const BRANDS = ['HP', 'Brother', 'Epson', 'Canon'];

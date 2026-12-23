@@ -16,7 +16,7 @@ import { listInstalledDrivers, addNetworkPrinter, probePrinterAddress } from './
 import { createAutoUpdater } from './updater.js';
 
 const run = promisify(execFile);
-const root = resolve(process.env.LOCALAPPDATA || '.', 'SmartPrintConnector');
+const root = resolve(process.env.LOCALAPPDATA || '.', 'AkyteqSmartPrintConnector');
 await mkdir(root, { recursive: true });
 
 const logFile = join(root, 'connector.log');
