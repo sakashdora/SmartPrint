@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
 import { digest } from './security.js';
 import { getIdempotentResult, saveIdempotentResult } from './idempotency.js';
+import { deleteShopDocument, deleteExternalObjectKeys } from './storage.js';
+import { notifyOrderUpdate } from './notifications.js';
 const fail = (status, message) => Object.assign(new Error(message), { status });
-export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit }) {
+export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit, onOrderQueued = () => {} }) {
   const owner = requireRole('owner');
   app.get('/api/owner/payments', owner, async (req, res) => { const [row] = await db.query('SELECT p.* FROM shop_payments p JOIN shops s ON s.id=p.shop_id WHERE s.owner_id=$1', [req.user.id]); res.json(row ?? null); });
   app.put('/api/owner/payments', owner, async (req, res) => {
@@ -98,6 +100,8 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
         await collect(tx, order, reference);
         await audit(tx, req.user.id, 'upi.manually_verified', order.id);
       });
+      onOrderQueued(order.shop_id);
+      notifyOrderUpdate(order.id, { status: 'queued', payment: 'paid' });
       import('./notifications.js').then(({ createNotification }) => {
         createNotification(db, {
           shopId: order.shop_id,
@@ -129,6 +133,7 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
     }
     if (!['cash', 'upi'].includes(order.method)) throw fail(409, 'Use the payment provider dashboard for gateway refunds.');
     if (req.body.confirmed !== true || reference.length < 3 || reference.length > 100) throw fail(400, 'Confirm money was returned and enter the refund reference.');
+    const deletedKeys = [];
     await db.transaction(async tx => {
       const changed = await tx.query("UPDATE orders SET payment='refunded',deleted_at=$2 WHERE id=$1 AND payment='paid' AND status IN ('cancelled','failed','expired','payment_review') RETURNING id", [order.id, new Date().toISOString()]);
       if (!changed.length) {
@@ -137,13 +142,73 @@ export function paymentRoutes(app, { db, ownerOrder, requireRole, collect, audit
       }
       await tx.query("INSERT INTO refunds (order_id,shop_id,amount,method,state,reference,reason,created) VALUES ($1,$2,$3,$4,'completed',$5,$6,$7)", [order.id, order.shop_id, order.amount, order.method, reference, 'Order not fulfilled', new Date().toISOString()]);
       await tx.query('INSERT INTO order_history (id,order_id,from_status,to_status,actor,action,detail,created) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)', [randomUUID(), order.id, order.status, 'refunded', req.user.id, 'refund.manually_confirmed', reference, new Date().toISOString()]);
-      await tx.query('DELETE FROM documents WHERE id=$1', [order.document_id]);
+      await deleteShopDocument(tx, order.document_id, { deferDeleteKeys: deletedKeys });
       await tx.query('DELETE FROM print_leases WHERE order_id=$1', [order.id]);
       await audit(tx, req.user.id, 'refund.manually_confirmed', order.id);
     });
+    deleteExternalObjectKeys(deletedKeys).catch(() => {});
+    notifyOrderUpdate(order.id, { payment: 'refunded' });
     const result = { ok: true };
     if (idempKey) await saveIdempotentResult(db, idempKey, req.user.id, 'order.refund', order.id, 200, result);
     res.json(result);
   });
   app.get('/api/owner/refunds', owner, async (req, res) => res.json(await db.query('SELECT r.* FROM refunds r JOIN shops s ON s.id=r.shop_id WHERE s.owner_id=$1 ORDER BY r.created DESC', [req.user.id])));
+  app.post('/api/owner/upi-reconcile/import', owner, async (req, res) => {
+    const csv = typeof req.body?.csv === 'string' ? req.body.csv : '';
+    if (!csv.trim()) throw fail(400, 'Upload or paste a bank statement CSV containing 12-digit UPI references.');
+    if (csv.length > 512 * 1024) throw fail(413, 'Bank statement CSV must be 512 KB or smaller.');
+    const [shop] = await db.query('SELECT id FROM shops WHERE owner_id=$1', [req.user.id]);
+    if (!shop) throw fail(404, 'Shop not found.');
+
+    const csvRefs = [];
+    const seen = new Set();
+    for (const match of csv.matchAll(/\b(\d{12})\b/g)) {
+      const ref = match[1];
+      if (!seen.has(ref)) {
+        seen.add(ref);
+        csvRefs.push(ref);
+        if (csvRefs.length >= 5000) break;
+      }
+    }
+
+    const rows = await db.query(
+      `SELECT o.id AS order_id, o.amount, o.status, o.payment, o.created, u.reference, u.reported_at
+       FROM upi_receipts u
+       JOIN orders o ON o.id = u.order_id
+       WHERE o.shop_id = $1 AND o.method = 'upi' AND u.reference IS NOT NULL
+       ORDER BY o.created DESC`,
+      [shop.id]
+    );
+
+    const byRef = new Map();
+    for (const row of rows) {
+      if (!byRef.has(row.reference)) byRef.set(row.reference, row);
+    }
+
+    const matched = [];
+    const pendingMatches = [];
+    const unmatchedInCsv = [];
+    for (const ref of csvRefs) {
+      const row = byRef.get(ref);
+      if (!row) {
+        unmatchedInCsv.push(ref);
+      } else if (row.payment === 'paid') {
+        matched.push({ reference: ref, orderId: row.order_id, amount: row.amount, status: row.status, payment: row.payment });
+      } else {
+        pendingMatches.push({ reference: ref, orderId: row.order_id, amount: row.amount, status: row.status, payment: row.payment });
+      }
+    }
+
+    const unmatchedOrders = rows
+      .filter(r => r.payment === 'pending' && r.status === 'awaiting_payment' && !seen.has(r.reference))
+      .map(r => ({ reference: r.reference, orderId: r.order_id, amount: r.amount, status: r.status, reportedAt: r.reported_at }));
+
+    res.json({
+      totalReferences: csvRefs.length,
+      matched,
+      pendingMatches,
+      unmatchedInCsv,
+      unmatchedOrders
+    });
+  });
 }

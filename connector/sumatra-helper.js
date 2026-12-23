@@ -10,6 +10,7 @@ const run = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export async function ensureSumatraPDF() {
+  if (process.platform !== 'win32') return null;
   const localApp = process.env.LOCALAPPDATA || '.';
   const candidatePaths = [
     process.env.SUMATRA_PATH,
@@ -86,35 +87,20 @@ const STATUS_BITS = [
   [0x20000, 'Toner low'], [0x400, 'Printing'], [0x4000, 'Processing'], [0x200, 'Busy'],
   [0x10000, 'Warming up'], [0x8000, 'Initializing'], [0x1000000, 'Power save'], [0x2000, 'Waiting']
 ];
-export function checkPrinterStatus(codeOrStr, workOffline = false) {
-  if (workOffline === true) {
-    return { status: 'Offline', operationalStatus: 'Offline', isOffline: true, needsAttention: true, isBusy: false };
-  }
-  if (codeOrStr == null || codeOrStr === '') {
-    return { status: 'Unknown', operationalStatus: 'Unknown', isOffline: false, needsAttention: false, isBusy: false };
-  }
+export function checkPrinterStatus(codeOrStr) {
+  if (codeOrStr == null || codeOrStr === '') return { status: 'Unknown', isOffline: false };
   if (typeof codeOrStr === 'string' && !/^\d+$/.test(codeOrStr)) {
-    if (/offline/i.test(codeOrStr)) return { status: 'Offline', operationalStatus: 'Offline', isOffline: true, needsAttention: true, isBusy: false };
-    if (/paused/i.test(codeOrStr)) return { status: 'Paused', operationalStatus: 'Paused', isOffline: false, needsAttention: true, isBusy: false };
-    if (/error|jam|paper|door|toner|attention/i.test(codeOrStr)) return { status: codeOrStr, operationalStatus: 'Error', isOffline: false, needsAttention: true, isBusy: false };
-    if (/printing|processing|busy|warming|initializing/i.test(codeOrStr)) return { status: 'Ready', operationalStatus: 'Busy', isOffline: false, needsAttention: false, isBusy: true, detail: codeOrStr };
-    if (/^(normal|ready|idle)$/i.test(codeOrStr)) return { status: 'Ready', operationalStatus: 'Ready', isOffline: false, needsAttention: false, isBusy: false };
-    return { status: codeOrStr, operationalStatus: codeOrStr, isOffline: false, needsAttention: false, isBusy: false };
+    if (/offline/i.test(codeOrStr)) return { status: 'Offline', isOffline: true };
+    if (/^(normal|ready|idle)$/i.test(codeOrStr)) return { status: 'Ready', isOffline: false };
+    return { status: codeOrStr, isOffline: false };
   }
   const code = Number(codeOrStr);
-  if (!Number.isInteger(code) || code === 0) return { status: 'Ready', operationalStatus: 'Ready', isOffline: false, needsAttention: false, isBusy: false };
-  if (code & 0x80) return { status: 'Offline', operationalStatus: 'Offline', isOffline: true, needsAttention: true, isBusy: false };
+  if (!Number.isInteger(code) || code === 0) return { status: 'Ready', isOffline: false };
+  if (code & 0x80) return { status: 'Offline', isOffline: true };
   const label = STATUS_BITS.find(([bit]) => code & bit)?.[1];
-  if (!label || /Power save|Waiting|Toner low/.test(label)) {
-    return { status: 'Ready', operationalStatus: 'Ready', isOffline: false, needsAttention: /Toner low/.test(label || ''), isBusy: false, detail: label };
-  }
-  if (/Printing|Processing|Busy|Warming|Initializing/.test(label)) {
-    return { status: 'Ready', operationalStatus: label === 'Printing' ? 'Printing' : 'Busy', isOffline: false, needsAttention: false, isBusy: true, detail: label };
-  }
-  if (label === 'Paused') {
-    return { status: 'Paused', operationalStatus: 'Paused', isOffline: false, needsAttention: true, isBusy: false, detail: label };
-  }
-  return { status: label, operationalStatus: 'Error', isOffline: false, needsAttention: true, isBusy: false, detail: label };
+  // Activity bits are a working printer; problem bits are reported but the spooler still queues.
+  if (!label || /Printing|Processing|Busy|Warming|Initializing|Power save|Waiting|Toner low/.test(label)) return { status: 'Ready', isOffline: false, detail: label };
+  return { status: label, isOffline: false };
 }
 
 const GENERIC_WORDS = new Set(['printer', 'printers', 'series', 'usb', 'wifi', 'wireless', 'network', 'copy', 'redirected', 'class', 'driver', 'pcl', 'pcl5', 'pcl6', 'ps', 'xl', 'gdi', 'universal', 'upd', 'the', 'and', 'on']);
@@ -211,62 +197,66 @@ export function resolveActivePrinter(targetName, printerList = []) {
   return { name: exact.Name, status: 'Offline', switched: false, port: exact.PortName };
 }
 
-export async function getWindowsPrinters() {
+export async function setDefaultWindowsPrinter(printerName) {
+  if (process.platform !== 'win32') return false;
+  const target = String(printerName || '').trim();
+  if (!target) throw new Error('Printer name is required.');
+  await run('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command',
+    '$ErrorActionPreference = "Stop"; $p = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $env:SMARTPRINT_TARGET } | Select-Object -First 1; if (-not $p) { throw "Printer not found in Windows." }; $r = Invoke-CimMethod -InputObject $p -MethodName SetDefaultPrinter; if ($r.ReturnValue -ne 0) { throw "Windows refused default printer change ($($r.ReturnValue))." }'
+  ], { timeout: 15000, windowsHide: true, env: { ...process.env, SMARTPRINT_TARGET: target } });
+  return true;
+}
+
+export async function getWindowsPrinters({ throwOnError = false } = {}) {
   if (process.platform !== 'win32') return [];
-  // Combines Get-Printer, Win32_Printer (Default & WorkOffline), and Get-PrinterPort (TCP/IP host address)
-  // in a single PowerShell invocation so USB, Wi-Fi, Ethernet, TCP/IP, Shared, and Virtual queues are captured.
+  // Get-Printer has no Default property, so the Windows default printer comes from Win32_Printer.
+  // PowerShell can take several seconds to start on a busy shop PC, so allow a generous timeout.
+  //
+  // PrinterStatus alone cannot tell whether a USB printer is plugged in: Windows keeps reporting an unplugged USB printer
+  // as normal. So two more facts are read: WorkOffline ("Use Printer Offline", which Windows also sets itself when it
+  // cannot reach the printer) and UsbPresent, whether the USB device behind a USB00x port is currently attached
+  // (true / false; null when the port is not a USB port or Windows could not enumerate devices).
   const ps = [
-    '$cim = @{}',
-    'Get-CimInstance -ClassName Win32_Printer -ErrorAction SilentlyContinue | ForEach-Object { $cim[[string]$_.Name] = $_ }',
-    '$ports = @{}',
-    'Get-PrinterPort -ErrorAction SilentlyContinue | ForEach-Object { $ports[[string]$_.Name] = $_ }',
-    '$list = @(Get-Printer -ErrorAction SilentlyContinue | ForEach-Object {',
-    '  $w = $cim[[string]$_.Name]; $pt = $ports[[string]$_.PortName];',
-    '  [pscustomobject]@{',
-    '    Name = [string]$_.Name;',
-    '    PrinterStatus = $_.PrinterStatus;',
-    '    PortName = [string]$_.PortName;',
-    '    PortHost = if ($pt -and $pt.PrinterHostAddress) { [string]$pt.PrinterHostAddress } else { "" };',
-    '    DriverName = [string]$_.DriverName;',
-    '    Default = if ($w) { [bool]$w.Default } else { $false };',
-    '    WorkOffline = if ($w) { [bool]$w.WorkOffline } else { $false };',
-    '    Shared = [bool]$_.Shared;',
-    '    ShareName = [string]$_.ShareName;',
-    '    Type = [string]$_.Type;',
-    '    Location = [string]$_.Location;',
-    '    Comment = [string]$_.Comment;',
-    '    JobCount = [int]($_.JobCount)',
-    '  }',
-    '})',
-    'if (-not $list.Count -and $cim.Count) {',
-    '  $list = @($cim.Values | ForEach-Object {',
-    '    [pscustomobject]@{ Name = [string]$_.Name; PrinterStatus = if ($_.WorkOffline) { 128 } else { 0 }; PortName = [string]$_.PortName; PortHost = ""; DriverName = [string]$_.DriverName; Default = [bool]$_.Default; WorkOffline = [bool]$_.WorkOffline; Shared = [bool]$_.Shared; ShareName = [string]$_.ShareName; Type = ""; Location = [string]$_.Location; Comment = [string]$_.Comment; JobCount = 0 }',
-    '  })',
-    '}',
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    '$def = (Get-CimInstance -ClassName Win32_Printer -Filter "Default=TRUE" | Select-Object -First 1).Name',
+    '$offline = @{}; foreach ($c in @(Get-CimInstance -ClassName Win32_Printer)) { $offline[$c.Name] = [bool]$c.WorkOffline }',
+    '$ports = @{}; foreach ($pt in @(Get-PrinterPort)) { $ports[$pt.Name] = [pscustomobject]@{ Monitor = $pt.PortMonitor; Host = $pt.PrinterHostAddress } }',
+    '$nodes = $null; try { $nodes = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like "USBPRINT*" } | ForEach-Object { $_.InstanceId }) } catch { $nodes = $null }',
+    'try { $queues = @(Get-Printer -ErrorAction Stop) } catch { Write-Error -ErrorRecord $_ -ErrorAction Continue; exit 1 }',
+    '$list = @(foreach ($p in $queues) { $usb = $null; if (($null -ne $nodes) -and ($p.PortName -match "^USB[0-9]+$")) { $usb = [bool](@($nodes | Where-Object { $_ -like ("*&" + $p.PortName) }).Count) }; $ptInfo = $ports[$p.PortName]; [pscustomobject]@{ Name = $p.Name; PrinterStatus = $p.PrinterStatus; PortName = $p.PortName; PortMonitor = $ptInfo.Monitor; PrinterHostAddress = $ptInfo.Host; DriverName = $p.DriverName; Default = ($p.Name -eq $def); Shared = [bool]$p.Shared; ShareName = $p.ShareName; Location = $p.Location; JobCount = [int]$p.JobCount; Type = [string]$p.Type; WorkOffline = [bool]$offline[$p.Name]; UsbPresent = $usb } })',
     'ConvertTo-Json -Compress -InputObject $list'
   ].join('; ');
   try {
-    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 20000, windowsHide: true });
-    if (!stdout || !stdout.trim()) return [];
+    const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 25000, windowsHide: true });
     const parsed = JSON.parse(stdout);
     return (Array.isArray(parsed) ? parsed : [parsed]).filter(p => p && p.Name);
-  } catch {
+  } catch (err) {
+    if (throwOnError) throw new Error('Windows could not read the printer queues. Check the Print Spooler service and try scanning again.', { cause: err });
     return [];
   }
 }
 
-export async function setWindowsDefaultPrinter(printerName) {
-  if (process.platform !== 'win32' || !printerName) throw new Error('Default printer can only be set on Windows.');
-  const ps = '(New-Object -ComObject WScript.Network).SetDefaultPrinter($env:SMARTPRINT_TARGET)';
-  await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
-    timeout: 15000,
-    windowsHide: true,
-    env: { ...process.env, SMARTPRINT_TARGET: String(printerName) }
-  });
-  return true;
+// Which Windows printer a job goes to. Normally a missing or offline printer is replaced by a similar one (a USB printer
+// moved to another socket comes back as "... (Copy 1)"). With several printers on one PC that would send a colour job
+// meant for one printer to another, so `strict` uses exactly the named printer or fails with a clear message.
+export function selectPrintTarget(printerName, installed, { strict = false } = {}) {
+  if (strict) {
+    const exact = installed.find(p => p?.Name && p.Name.toLowerCase() === String(printerName ?? '').toLowerCase());
+    if (!exact) throw new Error(`Printer "${printerName}" is not installed in Windows on this PC. Install its driver, print a Windows test page, then reconnect it in SmartPrint.`);
+    if (checkPrinterStatus(exact.PrinterStatus).isOffline) throw new Error(`Printer "${exact.Name}" is Offline in Windows (Port: ${exact.PortName || 'Unknown'}). Check its power and cable or WiFi connection.`);
+    return { name: exact.Name, status: 'Ready', switched: false };
+  }
+  const resolution = pickPrinter(printerName, installed);
+  if (!resolution.name) throw new Error(`${resolution.reason} Install the printer driver and print a Windows test page first.`);
+  if (resolution.status === 'Offline') {
+    const port = installed.find(p => p.Name === resolution.name)?.PortName;
+    throw new Error(`Printer "${resolution.name}" is Offline in Windows (Port: ${port || 'Unknown'}). Check the USB cable and power. If the cable was moved to another USB socket, open Printer properties > Ports and tick the active USB00x port.`);
+  }
+  return resolution;
 }
 
-export async function printPdfToWindowsPrinter({ pdfPath, printerName, options = {}, sumatraPath = null, exactOnly = false }) {
+export async function printPdfToWindowsPrinter({ pdfPath, printerName, options = {}, sumatraPath = null, strict = false }) {
   if (!existsSync(pdfPath)) {
     throw new Error(`Print file not found at ${pdfPath}`);
   }
@@ -274,26 +264,11 @@ export async function printPdfToWindowsPrinter({ pdfPath, printerName, options =
   if (process.platform === 'win32') {
     const installed = await getWindowsPrinters();
     if (installed.length) {
-      if (exactOnly) {
-        const exact = installed.find(p => p.Name && p.Name.toLowerCase() === String(printerName || '').toLowerCase());
-        if (!exact) throw new Error(`Selected printer "${printerName}" is not installed in Windows.`);
-        const st = checkPrinterStatus(exact.PrinterStatus, exact.WorkOffline);
-        if (st.isOffline) {
-          throw new Error(`Printer "${exact.Name}" is Offline in Windows (Port: ${exact.PortName || 'Unknown'}).`);
-        }
-        targetPrinter = exact.Name;
-      } else {
-        // Re-resolved for every job: a USB printer moved to another socket (common with the HP LaserJet
-        // 1020/P1108) is reinstalled by Windows as "... (Copy 1)" on a new USB port.
-        const resolution = pickPrinter(printerName, installed);
-        if (!resolution.name) throw new Error(`${resolution.reason} Install the printer driver and print a Windows test page first.`);
-        if (resolution.switched) console.log(`[Print Helper] ${resolution.reason}`);
-        targetPrinter = resolution.name;
-        if (resolution.status === 'Offline') {
-          const port = installed.find(p => p.Name === targetPrinter)?.PortName;
-          throw new Error(`Printer "${targetPrinter}" is Offline in Windows (Port: ${port || 'Unknown'}). Check the USB cable and power. If the cable was moved to another USB socket, open Printer properties > Ports and tick the active USB00x port.`);
-        }
-      }
+      // Re-resolved for every job: a USB printer moved to another socket (common with the HP LaserJet
+      // 1020/P1108) is reinstalled by Windows as "... (Copy 1)" on a new USB port.
+      const resolution = selectPrintTarget(printerName, installed, { strict });
+      if (resolution.switched) console.log(`[Print Helper] ${resolution.reason}`);
+      targetPrinter = resolution.name;
     }
   }
 
@@ -380,6 +355,7 @@ async function listJobs(printerName) {
   const parsed = JSON.parse(stdout.trim() || '[]');
   return (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
 }
+export { removeJob as removePrintJob };
 async function removeJob(printerName, id) {
   await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Remove-PrintJob -PrinterName $env:SMARTPRINT_TARGET -ID ([int]$env:SMARTPRINT_JOB) -Confirm:$false -ErrorAction Stop'], { timeout: 15000, windowsHide: true, env: { ...process.env, SMARTPRINT_TARGET: printerName, SMARTPRINT_JOB: String(id) } });
 }

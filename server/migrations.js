@@ -160,17 +160,178 @@ export const migrations = [
     id: '0018_device_capability_source',
     description: 'Shop printers remember whether colour/two-sided were set by the owner (manual) or read from the driver',
     async up(tx) { await tx.query('SELECT cap_source FROM devices LIMIT 1'); }
+  }
+  ,
+  {
+    id: '0019_printer_health',
+    description: 'Printers store the last health state Windows reported (state, detail, time, source) apart from the connector heartbeat',
+    async up(tx) { await tx.query('SELECT health, health_detail, health_checked, health_source FROM devices LIMIT 1'); }
+  }
+  ,
+  {
+    id: '0020_printer_detected_abilities',
+    description: 'Printers remember what the driver reported (colour, two-sided, when) apart from what the owner set',
+    async up(tx) { await tx.query('SELECT det_color, det_duplex, det_at FROM devices LIMIT 1'); }
+  }
+  ,
+  {
+    id: '0021_printer_connect_metadata',
+    description: 'Printers store port, driver, connection type, default flag, paper sizes, resolution, connector identity, and orders support target_device_id',
+    async up(tx) {
+      await tx.query('SELECT port_name, driver_name, connection_type, is_default, paper_sizes, resolution_dpi, machine_name, connector_id, connector_version, queue_jobs FROM devices LIMIT 1');
+      await tx.query('SELECT target_device_id FROM orders LIMIT 1');
+      await tx.query('CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_active_name ON devices(shop_id, LOWER(name)) WHERE active=1');
+    }
+  }
+  ,
+  {
+    id: '0022_shop_connectors',
+    description: 'Shop-scoped Windows connector registrations and short-lived pairing tokens',
+    async up(tx) {
+      await tx.query('SELECT 1 FROM connectors LIMIT 1');
+      await tx.query('SELECT 1 FROM connector_pairings LIMIT 1');
+    }
   },
   {
-    id: '0019_printer_connect_metadata',
-    description: 'Shop printers store connector identity, driver/port metadata, paper sizes, operational status, default flag, and target_device_id on orders',
+    id: '0023_shop_gateway_finance',
+    description: 'Shop Route accounts, held transfers, refund requests, and payment disputes',
     async up(tx) {
-      await tx.query('SELECT connector_id, connector_version, machine_name, windows_queue_name, driver_name, port_name, connection_type, manufacturer, model, paper_sizes, resolution, is_default, is_windows_default, device_status, last_status_check, last_error, queue_depth FROM devices LIMIT 1');
-      await tx.query('SELECT target_device_id FROM orders LIMIT 1');
+      for (const table of ['shop_route_accounts', 'order_gateway_finance', 'order_refund_requests', 'order_gateway_refunds', 'order_gateway_disputes', 'order_gateway_signals']) {
+        await tx.query(`SELECT 1 FROM ${table} LIMIT 1`);
+      }
+    }
+  },
+  {
+    id: '0024_shop_payout_requests',
+    description: 'Shop payout requests, reserved orders, and per-shop fee settings',
+    async up(tx) {
+      await tx.query('SELECT fee_bps FROM shop_route_accounts LIMIT 1');
+      await tx.query('SELECT id FROM shop_payout_requests LIMIT 1');
+      await tx.query('SELECT order_id FROM shop_payout_items LIMIT 1');
+    }
+  },
+  {
+    id: '0025_shop_finance_journal',
+    description: 'Immutable shop journal, fee snapshots, bank review and reconciliation evidence',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        await tx.query("CREATE OR REPLACE FUNCTION smartprint.shop_finance_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shop finance records are immutable'; END; $$");
+      }
+      for (const table of ['shop_finance_postings', 'shop_fee_rules', 'shop_fee_snapshots', 'shop_bank_settlement_evidence', 'shop_refund_amounts']) {
+        if (postgres) {
+          await tx.query(`DROP TRIGGER IF EXISTS shop_finance_immutable ON smartprint.${table}`);
+          await tx.query(`CREATE TRIGGER shop_finance_immutable BEFORE UPDATE OR DELETE ON smartprint.${table} FOR EACH ROW EXECUTE FUNCTION smartprint.shop_finance_immutable()`);
+        } else {
+          await tx.query(`CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT, 'shop finance records are immutable'); END`);
+          await tx.query(`CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT, 'shop finance records are immutable'); END`);
+        }
+      }
+    }
+  },
+  {
+    id: '0026_multi_pc_printers',
+    description: 'Scope active printer name uniqueness per shop connector so multiple PCs can scale independently',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        await tx.query('DROP INDEX IF EXISTS smartprint.devices_shop_active_name');
+        await tx.query("UPDATE devices d SET active=0 FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY shop_id, COALESCE(connector_id, ''), LOWER(name) ORDER BY heartbeat DESC NULLS LAST, id) AS rn FROM devices WHERE active=1) dup WHERE d.id=dup.id AND dup.rn > 1");
+      } else {
+        await tx.query('DROP INDEX IF EXISTS devices_shop_active_name');
+      }
+      await tx.query("CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1");
+    }
+  },
+  {
+    id: '0027_single_merchant_payouts',
+    description: 'Shop payout destinations and admin transfer reference tracking for single-merchant settlements',
+    async up(tx) {
+      await tx.query('SELECT shop_id, method FROM shop_payout_destinations LIMIT 1');
+      await tx.query('SELECT transfer_reference, transferred_at, transferred_by FROM shop_payout_requests LIMIT 1');
+    }
+  },
+  {
+    id: '0028_connector_cloud_relay',
+    description: 'Connector outbound HTTPS authentication, 6-digit link codes, and remote Cloud-Relay commands',
+    async up(tx) {
+      await tx.query('SELECT token_hash, drivers_json FROM connectors LIMIT 1');
+      await tx.query('SELECT link_code FROM connector_pairings LIMIT 1');
+      await tx.query('SELECT id, type, state FROM connector_commands LIMIT 1');
+      await tx.query('CREATE UNIQUE INDEX IF NOT EXISTS connectors_token_hash ON connectors(token_hash) WHERE token_hash IS NOT NULL');
+    }
+  },
+  {
+    id: '0029_shop_object_storage',
+    description: 'Optional external S3/R2 object keys and byte sizes for shop uploads and documents',
+    async up(tx) {
+      await tx.query('SELECT object_key, byte_size FROM documents LIMIT 1');
+      await tx.query('SELECT object_key FROM upload_chunks LIMIT 1');
+    }
+  },
+  {
+    id: '0030_field_workers',
+    description: 'Field worker profiles, shop assignments, onboarding progress tracking, and activity log',
+    async up(tx, { postgres }) {
+      if (postgres) {
+        const rows = await tx.query("SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid=COALESCE(to_regclass('smartprint.users'), to_regclass('users')) AND contype='c' AND conname='users_role_check'");
+        if (rows.length && !String(rows[0].def).includes("'field_worker'")) {
+          throw new Error("users_role_check does not allow 'field_worker'; run npm run migrate with the database owner login");
+        }
+      }
+      await tx.query('SELECT user_id, full_name FROM field_worker_profiles LIMIT 1');
+      await tx.query('SELECT shop_id, worker_id FROM field_worker_shops LIMIT 1');
+      await tx.query('SELECT shop_id, test_print_status, razorpay_test_status FROM shop_onboarding_progress LIMIT 1');
+      await tx.query('SELECT id, worker_id, step_key FROM field_worker_activity LIMIT 1');
+    }
+  },
+  {
+    id: '0031_zero_install_print_and_bank_crypto',
+    description: 'Zero-install print station state and encrypted shop payout bank account numbers',
+    async up(tx) {
+      await tx.query('SELECT shop_id, mode, station_heartbeat, printer_email FROM shop_print_stations LIMIT 1');
+      await tx.query('SELECT account_number_enc, account_number_last4 FROM shop_payout_destinations LIMIT 1');
+      const rows = await tx.query("SELECT shop_id, account_number FROM shop_payout_destinations WHERE account_number IS NOT NULL AND account_number<>'' AND account_number_enc IS NULL");
+      if (rows.length) {
+        const master = loadKey();
+        for (const row of rows) {
+          const raw = String(row.account_number).trim();
+          const sealed = encrypt(Buffer.from(raw, 'utf8'), master);
+          await tx.query(
+            'UPDATE shop_payout_destinations SET account_number_enc=$1, account_number_last4=$2, account_number=NULL WHERE shop_id=$3',
+            [JSON.stringify({ payload: sealed.payload.toString('hex'), iv: sealed.iv, tag: sealed.tag }), raw.slice(-4), row.shop_id]
+          );
+        }
+      }
+    }
+  },
+  {
+    id: '0032_perf_indexes',
+    description: 'Composite indexes for fast workspace tab queries on notifications, connectors, and field worker assignments',
+    async up(tx) {
+      for (const ddl of [
+        'CREATE INDEX IF NOT EXISTS field_worker_shops_shop ON field_worker_shops(shop_id, status)',
+        'CREATE INDEX IF NOT EXISTS connectors_shop_created ON connectors(shop_id, created)',
+        'CREATE INDEX IF NOT EXISTS notifications_shop_unread ON notifications(shop_id, is_read, created)'
+      ]) {
+        await tx.query(ddl);
+      }
+    }
+  },
+  {
+    id: '0033_t2_settlement_and_terms',
+    description: 'T+2 settlement policy table, order completed_at timestamp, and user terms acceptance columns',
+    async up(tx) {
+      await tx.query(`CREATE TABLE IF NOT EXISTS shop_settlement_policy (
+        mode TEXT PRIMARY KEY CHECK(mode IN ('test','live')),
+        settlement_days INTEGER NOT NULL DEFAULT 2 CHECK(settlement_days >= 0 AND settlement_days <= 30),
+        updated_at TEXT NOT NULL,
+        updated_by TEXT REFERENCES users(id)
+      )`);
+      await tx.query("UPDATE orders SET completed_at=COALESCE(deleted_at, created) WHERE status='completed' AND completed_at IS NULL");
     }
   }
 ];
 
+import { encrypt, loadKey } from './security.js';
 const now = () => new Date().toISOString();
 
 export async function appliedMigrations(db) {

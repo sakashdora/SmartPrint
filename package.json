@@ -13,6 +13,7 @@
     "build": "node scripts/build.mjs",
     "admin:create": "node --env-file-if-exists=.env scripts/provision-admin.js",
     "demo": "node server/index.js",
+    "demo:razorpay": "node scripts/razorpay-demo.mjs",
     "test:neon": "node --env-file-if-exists=.env scripts/neon-integration.mjs",
     "env:check": "node --env-file-if-exists=.env scripts/env-status.mjs",
     "account:recover": "node --env-file-if-exists=.env scripts/recover-account.mjs"
@@ -21,7 +22,6 @@
     "node": "24.x"
   },
   "dependencies": {
-    "@napi-rs/canvas": "^1.0.13",
     "@node-rs/argon2": "^2.2.2",
     "@simplewebauthn/browser": "^14.0.0",
     "@simplewebauthn/server": "^14.0.3",
@@ -31,5 +31,8 @@
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "sharp": "^0.35.5"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^1.0.13"
   }
 }

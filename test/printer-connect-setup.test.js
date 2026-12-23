@@ -4,182 +4,750 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-process.env.LOCALAPPDATA = mkdtempSync(join(tmpdir(), 'smartprint-connect-setup-'));
+process.env.LOCALAPPDATA = mkdtempSync(join(tmpdir(), 'smartprint-connect-test-'));
 
 const { openDatabase } = await import('../server/db.js');
 const { createApp } = await import('../server/index.js');
-const { formatPrinterList } = await import('../server/devices.js');
-const { classifyConnection, extractManufacturerModel, probePrinterCapabilities } = await import('../server/printer-capabilities.js');
-const { checkPrinterStatus, getWindowsPrinters } = await import('../connector/sumatra-helper.js');
+const { classifyConnection, normalizePaperSizes, probePrinterCapabilities } = await import('../server/printer-capabilities.js');
+const { getWindowsPrinters } = await import('../connector/sumatra-helper.js');
 const { createBridgeHandler } = await import('../connector/local-bridge.js');
-const { createServer } = await import('node:http');
 
-async function startApp(t) {
+test('classifyConnection distinguishes USB, Wi-Fi, Ethernet/LAN, TCP/IP, Shared, and Virtual printers', () => {
+  assert.equal(classifyConnection({ name: 'HP LaserJet 1020', port: 'USB003' }).kind, 'usb');
+  assert.equal(classifyConnection({ name: 'Brother WiFi', port: 'WSD-1234' }).kind, 'wifi');
+  assert.equal(classifyConnection({ name: 'Office Ethernet Printer', port: 'IP_192.168.1.50' }).kind, 'ethernet');
+  assert.equal(classifyConnection({ name: 'Canon LBP', port: 'IP_192.168.1.55' }).kind, 'tcpip');
+  assert.equal(classifyConnection({ name: '\\\\PRINT-SRV\\HP-Floor2', port: '\\\\PRINT-SRV\\HP-Floor2' }).kind, 'shared');
+  assert.equal(classifyConnection({ name: 'Microsoft Print to PDF', port: 'PORTPROMPT:' }).kind, 'virtual');
+});
+
+test('normalizePaperSizes maps Windows PageMediaSize names cleanly', () => {
+  assert.deepEqual(normalizePaperSizes(['ISOA4', 'NorthAmericaLetter', 'NorthAmericaLegal', 'ISOA4']), ['A4', 'Letter', 'Legal']);
+});
+
+async function startServer(t) {
   const db = await openDatabase({ url: null, path: ':memory:' });
   const service = await createApp({ database: db });
   const server = service.app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   t.after(async () => { await new Promise(resolve => server.close(resolve)); await service.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const req = async (path, { method = 'GET', body, cookie, token, lease } = {}) => {
-    const response = await fetch(base + path, {
+  const request = async (path, { method = 'GET', body, cookie, token } = {}) => {
+    const res = await fetch(base + path, {
       method,
       headers: {
-        'X-Forwarded-For': '203.0.113.9',
         ...(body ? { 'Content-Type': 'application/json' } : {}),
         ...(cookie ? { Cookie: cookie } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(lease ? { 'X-Lease-Token': lease } : {})
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
       },
       ...(body ? { body: JSON.stringify(body) } : {})
     });
-    return { status: response.status, body: response.headers.get('content-type')?.includes('json') ? await response.json() : await response.text() };
+    return {
+      status: res.status,
+      body: (res.headers.get('content-type') || '').includes('json') ? await res.json() : null,
+      cookie: res.headers.get('set-cookie')?.split(';')[0]
+    };
   };
   const login = await fetch(base + '/api/auth/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.9' },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'owner@smartprint.local', password: 'SmartPrintDemo!2026' })
   });
-  return { db, req, owner: login.headers.get('set-cookie')?.split(';')[0] };
+  const owner = login.headers.get('set-cookie')?.split(';')[0];
+  return { db, request, owner };
 }
 
-test('classifyConnection distinguishes USB, Wi-Fi, Ethernet/LAN, TCP/IP, Shared, and Virtual printers', () => {
-  assert.equal(classifyConnection({ port: 'USB001', name: 'HP LaserJet 1020' }).connectionCode, 'usb');
-  assert.equal(classifyConnection({ port: 'WSD-1234', name: 'Brother DCP-T820DW' }).connectionCode, 'wifi');
-  assert.equal(classifyConnection({ port: 'NPI1A2B3C', name: 'HP OfficeJet' }).connectionCode, 'ethernet');
-  assert.equal(classifyConnection({ port: '192.168.1.55', name: 'Canon iR', portHost: '192.168.1.55' }).connectionCode, 'tcpip');
-  assert.equal(classifyConnection({ port: '\\\\DESK-01\\Canon', name: '\\\\DESK-01\\Canon', shared: true }).connectionCode, 'shared');
-  assert.equal(classifyConnection({ port: 'PORTPROMPT:', name: 'Microsoft Print to PDF' }).connectionCode, 'virtual');
-});
+test('connect, disconnect, reconnect, set-default, targeted test-print, and diagnostics lifecycle', async t => {
+  const { db, request, owner } = await startServer(t);
 
-test('extractManufacturerModel parses vendor and model cleanly', () => {
-  assert.deepEqual(extractManufacturerModel('HP LaserJet 1020 (Copy 1)', 'HP LaserJet 1020'), { manufacturer: 'HP', model: 'LaserJet 1020' });
-  assert.deepEqual(extractManufacturerModel('Brother DCP-T820DW Printer', 'Brother DCP-T820DW Printer'), { manufacturer: 'Brother', model: 'DCP-T820DW' });
-});
-
-test('checkPrinterStatus handles WorkOffline and granular spooler states', () => {
-  assert.equal(checkPrinterStatus(0, true).isOffline, true);
-  assert.equal(checkPrinterStatus(0, true).operationalStatus, 'Offline');
-  assert.equal(checkPrinterStatus(0x1, false).operationalStatus, 'Paused');
-  assert.equal(checkPrinterStatus(0x2, false).operationalStatus, 'Error');
-  assert.equal(checkPrinterStatus(0x400, false).operationalStatus, 'Printing');
-  assert.equal(checkPrinterStatus(0x200, false).operationalStatus, 'Busy');
-  assert.equal(checkPrinterStatus(0, false).operationalStatus, 'Ready');
-});
-
-test('formatPrinterList formats multiple USB, Wi-Fi, Ethernet, Shared, and duplicate queues', () => {
-  const formatted = formatPrinterList([
-    { Name: 'HP LaserJet 1020', PortName: 'USB001', DriverName: 'HP LaserJet 1020', PrinterStatus: 0, Default: true },
-    { Name: 'HP LaserJet 1020 (Copy 1)', PortName: 'USB002', DriverName: 'HP LaserJet 1020', PrinterStatus: 128, WorkOffline: true },
-    { Name: 'Brother DCP-T820DW', PortName: 'WSD-999', DriverName: 'Brother DCP-T820DW', PrinterStatus: 0 },
-    { Name: 'Epson L3250', PortName: '192.168.1.22', PortHost: '192.168.1.22', DriverName: 'EPSON L3250 Series', PrinterStatus: 0 },
-    { Name: '\\\\SERVER\\Ricoh MP', PortName: '\\\\SERVER\\Ricoh', Shared: true, DriverName: 'Ricoh PCL6', PrinterStatus: 0 }
-  ]);
-  assert.equal(formatted.length, 5);
-  assert.equal(formatted[0].isDefault, true);
-  assert.equal(formatted[1].status, 'Offline');
-  assert.equal(formatted[2].connectionType, 'Wi-Fi');
-  assert.equal(formatted[3].connectionType, 'TCP/IP');
-  assert.equal(formatted[4].connectionType, 'Shared Network');
-});
-
-test('multiple printers connect independently, default switches cleanly, and test print targets only selected printer', async t => {
-  const { req, owner } = await startApp(t);
-  const p1 = (await req('/api/owner/printers/autoconnect', {
+  // 1. Connect Printer A (USB mono) and Printer B (Wi-Fi colour duplex)
+  const pA = await request('/api/owner/printers/autoconnect', {
     method: 'POST', cookie: owner,
-    body: { name: 'HP LaserJet 1020', portName: 'USB001', driverName: 'HP LaserJet 1020', connectionType: 'USB', color: false, duplex: false, manual: true }
-  })).body;
-  const p2 = (await req('/api/owner/printers/autoconnect', {
-    method: 'POST', cookie: owner,
-    body: { name: 'Brother DCP-T820DW', portName: 'WSD-123', driverName: 'Brother DCP-T820DW', connectionType: 'Wi-Fi', color: true, duplex: true, manual: true }
-  })).body;
-  assert.equal(p1.isDefault, true);
-  assert.equal(p2.isDefault, false);
-
-  await req('/api/device/heartbeat', { method: 'POST', token: p1.token, body: { connectorId: 'conn-1', version: '2.1.0', machineName: 'SHOP-PC', deviceStatus: 'Ready' } });
-  await req('/api/device/heartbeat', { method: 'POST', token: p2.token, body: { connectorId: 'conn-1', version: '2.1.0', machineName: 'SHOP-PC', deviceStatus: 'Ready' } });
-
-  // Switch default to p2
-  const defRes = await req(`/api/owner/devices/${p2.id}/default`, { method: 'POST', cookie: owner });
-  assert.equal(defRes.status, 200);
-  const list = (await req('/api/owner/devices', { cookie: owner })).body;
-  assert.equal(list.find(d => d.id === p2.id).is_default, 1);
-  assert.equal(list.find(d => d.id === p1.id).is_default, 0);
-
-  // Target test print specifically to p1
-  const tp = await req(`/api/owner/devices/${p1.id}/test-print`, { method: 'POST', cookie: owner });
-  assert.equal(tp.status, 200);
-  // p2 must NOT be able to claim p1's test print
-  const p2Claim = await req('/api/device/claim', { method: 'POST', token: p2.token });
-  assert.equal(p2Claim.body, null);
-  // p1 claims its own test print
-  const p1Claim = await req('/api/device/claim', { method: 'POST', token: p1.token });
-  assert.equal(p1Claim.body.id, tp.body.orderId);
-
-  // Track test print status transitions
-  await req(`/api/device/jobs/${tp.body.orderId}/events`, { method: 'POST', token: p1.token, lease: p1Claim.body.token, body: { event: 'submitted' } });
-  let st = (await req(`/api/owner/devices/${p1.id}/test-print/${tp.body.orderId}`, { cookie: owner })).body;
-  assert.equal(st.leaseState, 'submitted');
-  await req(`/api/device/jobs/${tp.body.orderId}/events`, { method: 'POST', token: p1.token, lease: p1Claim.body.token, body: { event: 'awaiting_confirmation' } });
-  st = (await req(`/api/owner/devices/${p1.id}/test-print/${tp.body.orderId}`, { cookie: owner })).body;
-  assert.equal(st.status, 'awaiting_confirmation');
-
-  // Disconnect p1 safely without breaking p2
-  const del = await req(`/api/owner/devices/${p1.id}`, { method: 'DELETE', cookie: owner });
-  assert.equal(del.status, 200);
-  assert.equal((await req('/api/device/heartbeat', { method: 'POST', token: p1.token })).status, 401);
-  assert.equal((await req('/api/device/heartbeat', { method: 'POST', token: p2.token })).status, 200);
-});
-
-test('local-bridge supports /status, /pair, /unpair, and /default-printer with origin enforcement', async t => {
-  let bound = [];
-  let defaultSet = null;
-  const server = createServer(createBridgeHandler({
-    state: () => ({ base: 'http://localhost:3000', connectorId: 'cid-1', connectorVersion: '2.1.0', machineName: 'WIN-PC', linked: bound.length > 0, needsRelink: false, printer: bound[0]?.printer || '', bindings: bound }),
-    printers: async () => [{ name: 'HP LaserJet 1020', connectionType: 'USB', status: 'Ready' }],
-    pair: async ({ url, token, printer }) => { bound.push({ url, token, printer }); return { printer }; },
-    unpair: async ({ printer }) => { bound = bound.filter(b => b.printer !== printer); },
-    setDefault: async ({ printer }) => { defaultSet = printer; }
-  }));
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  t.after(() => new Promise(r => server.close(r)));
-  const bridgeBase = `http://127.0.0.1:${server.address().port}`;
-
-  const untrusted = await fetch(`${bridgeBase}/status`, { headers: { Origin: 'https://evil.example' } });
-  assert.equal(untrusted.status, 403);
-
-  const pair = await fetch(`${bridgeBase}/pair`, {
-    method: 'POST',
-    headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: 'http://localhost:3000', token: 'a'.repeat(32), printer: 'HP LaserJet 1020' })
-  });
-  assert.equal(pair.status, 200);
-
-  const def = await fetch(`${bridgeBase}/default-printer`, {
-    method: 'POST',
-    headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ printer: 'HP LaserJet 1020' })
-  });
-  assert.equal(def.status, 200);
-  assert.equal(defaultSet, 'HP LaserJet 1020');
-
-  const unpair = await fetch(`${bridgeBase}/unpair`, {
-    method: 'POST',
-    headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ printer: 'HP LaserJet 1020' })
-  });
-  assert.equal(unpair.status, 200);
-  assert.equal(bound.length, 0);
-});
-
-if (process.platform === 'win32') {
-  test('Windows integration: getWindowsPrinters and probePrinterCapabilities enumerate real local queues', async () => {
-    const printers = await getWindowsPrinters();
-    assert.ok(Array.isArray(printers));
-    if (printers.length > 0) {
-      assert.ok(printers[0].Name);
-      const caps = await probePrinterCapabilities([printers[0].Name]);
-      assert.ok(caps instanceof Map);
+    body: {
+      name: 'HP LaserJet 1020', color: false, duplex: false, manual: false,
+      portName: 'USB003', driverName: 'HP LaserJet 1020', connectionType: 'Wired USB Cable',
+      isDefault: true, paperSizes: ['A4', 'Letter'], resolutionDpi: 600,
+      machineName: 'SHOP-PC-1', connectorId: 'conn-1', connectorVersion: '3.1.0'
     }
   });
-}
+  assert.equal(pA.status, 200);
+
+  const pB = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: {
+      name: 'Brother DCP-T820DW', color: true, duplex: true, manual: false,
+      portName: 'IP_192.168.1.44', driverName: 'Brother DCP-T820DW Printer', connectionType: 'TCP/IP Network',
+      isDefault: false, paperSizes: ['A4', 'Legal'], resolutionDpi: 1200,
+      machineName: 'SHOP-PC-1', connectorId: 'conn-1', connectorVersion: '3.1.0'
+    }
+  });
+  assert.equal(pB.status, 200);
+
+  // Both connectors check in
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: pA.body.token })).status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: pB.body.token })).status, 200);
+
+  // 2. Verify metadata persisted
+  const list1 = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(list1.status, 200);
+  assert.equal(list1.body.length, 2);
+  const devA = list1.body.find(d => d.id === pA.body.id);
+  const devB = list1.body.find(d => d.id === pB.body.id);
+  assert.equal(devA.port_name, 'USB003');
+  assert.deepEqual(devA.paper_sizes, ['A4', 'Letter']);
+  assert.equal(devB.machine_name, 'SHOP-PC-1');
+
+  // 3. Set Printer B as default
+  const defRes = await request(`/api/owner/devices/${devB.id}/default`, { method: 'POST', cookie: owner });
+  assert.equal(defRes.status, 200);
+  const list2 = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(list2.body.find(d => d.id === devB.id).is_default, 1);
+  assert.equal(list2.body.find(d => d.id === devA.id).is_default, 0);
+
+  // 4. Targeted test print for Printer B: Printer A MUST NOT claim it!
+  const tp = await request(`/api/owner/devices/${devB.id}/test-print`, { method: 'POST', cookie: owner });
+  assert.equal(tp.status, 200);
+  assert.ok(tp.body.orderId);
+
+  const claimByA = await request('/api/device/claim', { method: 'POST', token: pA.body.token });
+  assert.equal(claimByA.status, 200);
+  assert.equal(claimByA.body, null, 'Printer A must never claim a test print targeted at Printer B');
+
+  const claimByB = await request('/api/device/claim', { method: 'POST', token: pB.body.token });
+  assert.equal(claimByB.status, 200);
+  assert.equal(claimByB.body.id, tp.body.orderId, 'Printer B claims its own targeted test print');
+
+  // Track test-print stage
+  const tpStatus = await request(`/api/owner/devices/${devB.id}/test-print/${tp.body.orderId}`, { cookie: owner });
+  assert.equal(tpStatus.status, 200);
+  assert.equal(tpStatus.body.stage, 'claimed_by_connector');
+
+  // 5. Diagnostics & Shop Isolation
+  const diag = await request(`/api/owner/devices/${devB.id}/diagnostics`, { cookie: owner });
+  assert.equal(diag.status, 200);
+  assert.equal(diag.body.connector_id, 'conn-1');
+  assert.equal(diag.body.recent_jobs.length, 1);
+
+  await db.query("INSERT INTO users (id,email,password,role) VALUES ('u-iso','iso@x.test','x','owner')");
+  await db.query("INSERT INTO shops (id,owner_id,slug,name,location,status) VALUES ('shop-iso','u-iso','iso-shop','Iso','Here','active')");
+  await db.query("INSERT INTO devices (id,shop_id,name,token,active) VALUES ('dev-iso','shop-iso','Other','tok-iso',1)");
+  assert.equal((await request('/api/owner/devices/dev-iso/diagnostics', { cookie: owner })).status, 404);
+
+  // 6. Disconnect Printer A and Reconnect it (must reactivate active=1)
+  assert.equal((await request(`/api/owner/devices/${devA.id}`, { method: 'DELETE', cookie: owner })).status, 200);
+  const afterDel = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(afterDel.body.find(d => d.id === devA.id).active, 0);
+
+  const reA = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'HP LaserJet 1020', color: false, duplex: false, manual: false }
+  });
+  assert.equal(reA.status, 200);
+  const afterRe = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(afterRe.body.find(d => d.id === devA.id).active, 1);
+});
+
+test('local-bridge /set-default and /refresh endpoints work with trusted origin', async () => {
+  let defaultCalled = '';
+  let refreshCalled = false;
+  const handler = createBridgeHandler({
+    state: () => ({ base: 'http://localhost:3000', connectorId: 'c1', connectorVersion: '3.1.0', machineName: 'PC', linked: true, needsRelink: false, printer: 'P1', linkedPrinters: [] }),
+    printers: async () => [],
+    pair: async () => ({ printer: 'P1' }),
+    setDefault: async ({ printer }) => { defaultCalled = printer; },
+    refresh: async () => { refreshCalled = true; return { printers: [], lastScanAt: new Date().toISOString() }; }
+  });
+  const server = (await import('node:http')).createServer(handler);
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  try {
+    const port = server.address().port;
+    const r1 = await fetch(`http://127.0.0.1:${port}/set-default`, { method: 'POST', headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' }, body: JSON.stringify({ printer: 'HP LaserJet 1020' }) });
+    assert.equal(r1.status, 200);
+    assert.equal(defaultCalled, 'HP LaserJet 1020');
+    const r2 = await fetch(`http://127.0.0.1:${port}/refresh`, { method: 'POST', headers: { Origin: 'http://localhost:3000' } });
+    assert.equal(r2.status, 200);
+    assert.equal(refreshCalled, true);
+  } finally {
+    await new Promise(r => server.close(r));
+  }
+});
+
+test('the live dashboard can scan and rescan a new unpaired Windows connector', async t => {
+  const production = 'https://smartprint-2-0.onrender.com';
+  const scannedAt = '2026-12-02T10:00:00.000Z';
+  const rescannedAt = '2026-12-02T10:01:00.000Z';
+  const printer = { name: 'Shop USB Printer', portName: 'USB001' };
+  const unplugged = { ...printer, status: 'Offline' };
+  let scanState = { lastScanAt: null, lastScanError: null };
+  let scans = 0;
+  let scanFailed = false;
+  const server = (await import('node:http')).createServer(createBridgeHandler({
+    state: () => ({ base: 'http://localhost:3000', linked: false, ...scanState }),
+    drivers: async () => ['Shop USB Driver'],
+    printers: async ({ fresh }) => {
+      scans++;
+      if (scanFailed) scanState.lastScanError = 'Windows could not read the printer queues.';
+      else scanState = { lastScanAt: fresh ? rescannedAt : scannedAt, lastScanError: null };
+      return [fresh ? unplugged : printer];
+    }
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = (path, { origin = production, method = 'GET' } = {}) => fetch(base + path, { method, headers: { Origin: origin } });
+
+  const preflight = await request('/pair', { method: 'OPTIONS' });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), production);
+
+  const initial = await request('/status?drivers=1');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.headers.get('access-control-allow-origin'), production);
+  const status = await initial.json();
+  assert.equal(status.linked, false);
+  assert.equal(status.lastScanAt, scannedAt);
+  assert.deepEqual(status.printers, [printer]);
+  assert.deepEqual(status.drivers, ['Shop USB Driver']);
+
+  const retry = await request('/status?fresh=1&drivers=1');
+  assert.equal(retry.status, 200);
+  const refreshed = await retry.json();
+  assert.deepEqual(refreshed.printers, [unplugged]);
+  assert.equal(refreshed.lastScanAt, rescannedAt);
+
+  scanFailed = true;
+  const failed = await request('/status?fresh=1&drivers=1');
+  const failedScan = await failed.json();
+  assert.equal(failedScan.lastScanError, 'Windows could not read the printer queues.');
+  assert.equal(failedScan.lastScanAt, rescannedAt);
+
+  const unrelated = await request('/status', { origin: 'https://other.onrender.com' });
+  assert.equal(unrelated.status, 403);
+  assert.equal(unrelated.headers.get('access-control-allow-origin'), null);
+  await unrelated.json();
+  assert.equal(scans, 3);
+});
+
+test('shop-scoped connector pairing prevents silent shop hijacking, supports transfer, device release, and last-printer disconnect', async t => {
+  const { request, owner } = await startServer(t);
+  const pt1 = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal(pt1.status, 200);
+  assert.ok(pt1.body.pairingToken);
+
+  const pair1 = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-multi-1', machineId: 'm1', machineName: 'SHOP-PC', version: '3.1.0', pairingToken: pt1.body.pairingToken }
+  });
+  assert.equal(pair1.status, 200);
+  assert.equal(pair1.body.shopId, 'shop-demo');
+
+  // Reusing a pairing token fails
+  const replay = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-multi-1', pairingToken: pt1.body.pairingToken }
+  });
+  assert.equal(replay.status, 400);
+
+  // Connect two printers on shop-demo using this connector
+  const dev1 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'HP LaserJet 1020', connectorId: 'conn-multi-1' }
+  });
+  assert.equal(dev1.status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: dev1.body.token })).status, 200);
+
+  const dev2 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'Brother DCP-T820DW', connectorId: 'conn-multi-1' }
+  });
+  assert.equal(dev2.status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: dev2.body.token })).status, 200);
+
+  // Register and sign in as a second shop owner on the same PC
+  const reg2 = await request('/api/auth/register', {
+    method: 'POST',
+    body: { email: 'shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Main Street', acceptTerms: true }
+  });
+  assert.equal(reg2.status, 201);
+  const login2 = await request('/api/auth/login', {
+    method: 'POST',
+    body: { email: 'shop2@x.test', password: 'AnotherStrongPassword!2026' }
+  });
+  assert.equal(login2.status, 200);
+  const owner2 = login2.cookie;
+
+  // Shop 2 calling /release on Shop 1's connector fails (404), as expected
+  assert.equal((await request('/api/owner/connectors/release', {
+    method: 'POST', cookie: owner2, body: { connectorId: 'conn-multi-1' }
+  })).status, 404);
+
+  // Shop 2 querying /api/owner/connectors?connectorId=... immediately sees the ownership conflict
+  const preCheck = await request('/api/owner/connectors?connectorId=conn-multi-1', { cookie: owner2 });
+  assert.equal(preCheck.status, 200);
+  assert.deepEqual(preCheck.body.conflict, { connectorId: 'conn-multi-1', ownerShopName: 'Campus Print Studio' });
+
+  // Shop 2 trying to pair without transfer gets 409 with structured ownership_conflict details
+  const pt2a = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner2 });
+  const conflict = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner2,
+    body: { connectorId: 'conn-multi-1', pairingToken: pt2a.body.pairingToken }
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.code, 'connector.ownership_conflict');
+  assert.equal(conflict.body.ownerShopName, 'Campus Print Studio');
+
+  // Transfer without pairingToken is rejected (400)
+  const noTok = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner2,
+    body: { connectorId: 'conn-multi-1', transfer: true }
+  });
+  assert.equal(noTok.status, 400);
+
+  // Pairing token was NOT consumed by the rolled-back 409, so transfer succeeds with it!
+  const transfer = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner2,
+    body: { connectorId: 'conn-multi-1', machineId: 'm1', machineName: 'SHOP-PC', version: '3.1.0', pairingToken: pt2a.body.pairingToken, transfer: true }
+  });
+  assert.equal(transfer.status, 200);
+  assert.equal(transfer.body.transferred, true);
+  assert.equal(transfer.body.shopName, 'Digital Store Two');
+
+  // Old shop's devices were deactivated and their tokens immediately rejected (401)
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: dev1.body.token })).status, 401);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: dev2.body.token })).status, 401);
+
+  // New shop can now connect its printer on the transferred connector
+  const devShop2 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner2,
+    body: { name: 'HP LaserJet 1020', connectorId: 'conn-multi-1' }
+  });
+  assert.equal(devShop2.status, 200);
+  const beat2 = await request('/api/device/heartbeat', { method: 'POST', token: devShop2.body.token });
+  assert.equal(beat2.status, 200);
+  assert.equal(beat2.body.shopName, 'Digital Store Two');
+
+  // Connector self-release via /api/device/release revokes ownership so Shop 1 can pair back cleanly
+  const selfRel = await request('/api/device/release', {
+    method: 'POST', token: devShop2.body.token, body: { connectorId: 'conn-multi-1' }
+  });
+  assert.equal(selfRel.status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: devShop2.body.token })).status, 401);
+
+  const ptBack = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  const pairBack = await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-multi-1', pairingToken: ptBack.body.pairingToken }
+  });
+  assert.equal(pairBack.status, 200);
+
+  // Reconnect both devices on Shop 1; disconnecting one keeps connector active, disconnecting the last revokes it
+  const re1 = await request('/api/owner/printers/autoconnect', { method: 'POST', cookie: owner, body: { name: 'HP LaserJet 1020', connectorId: 'conn-multi-1' } });
+  const re2 = await request('/api/owner/printers/autoconnect', { method: 'POST', cookie: owner, body: { name: 'Brother DCP-T820DW', connectorId: 'conn-multi-1' } });
+  assert.equal((await request(`/api/owner/devices/${re1.body.id}`, { method: 'DELETE', cookie: owner })).status, 200);
+  assert.equal((await request('/api/owner/connectors', { cookie: owner })).body.connectors[0].status, 'active');
+  assert.equal((await request(`/api/owner/devices/${re2.body.id}`, { method: 'DELETE', cookie: owner })).status, 200);
+  assert.equal((await request('/api/owner/connectors', { cookie: owner })).body.connectors[0].status, 'revoked');
+
+  // Device with NULL connector_id is still deactivated when /api/device/release passes connectorId
+  const legacyDev = await request('/api/owner/printers/autoconnect', { method: 'POST', cookie: owner, body: { name: 'Legacy Queue' } });
+  assert.equal(legacyDev.status, 200);
+  const legacyRel = await request('/api/device/release', { method: 'POST', token: legacyDev.body.token, body: { connectorId: 'conn-multi-1' } });
+  assert.equal(legacyRel.status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: legacyDev.body.token })).status, 401);
+});
+
+test('same shop supports multiple PCs with identical printer names and clean system switching', async t => {
+  const { request, owner } = await startServer(t);
+
+  // Pair PC-1 and PC-2 to the same shop
+  const pt1 = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal((await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-pc-1', machineId: 'm-pc1', machineName: 'COUNTER-1', version: '3.1.0', pairingToken: pt1.body.pairingToken }
+  })).status, 200);
+
+  const pt2 = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal((await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-pc-2', machineId: 'm-pc2', machineName: 'COUNTER-2', version: '3.1.0', pairingToken: pt2.body.pairingToken }
+  })).status, 200);
+
+  // Both PCs connect a printer with the exact same Windows queue name simultaneously
+  const d1 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'HP LaserJet 1020', connectorId: 'conn-pc-1', machineName: 'COUNTER-1' }
+  });
+  const d2 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'HP LaserJet 1020', connectorId: 'conn-pc-2', machineName: 'COUNTER-2' }
+  });
+  assert.equal(d1.status, 200);
+  assert.equal(d2.status, 200);
+  assert.notEqual(d1.body.id, d2.body.id, 'each PC gets its own independent device record');
+
+  // Both PCs heartbeat and report scanned printers without clobbering each other
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: d1.body.token })).status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: d2.body.token })).status, 200);
+  await request('/api/device/printers/scanned', {
+    method: 'POST', token: d1.body.token,
+    body: { printers: [{ name: 'HP LaserJet 1020' }, { name: 'PC1 Extra' }], connector: { id: 'conn-pc-1', machineName: 'COUNTER-1' } }
+  });
+  await request('/api/device/printers/scanned', {
+    method: 'POST', token: d2.body.token,
+    body: { printers: [{ name: 'HP LaserJet 1020' }, { name: 'PC2 Extra' }], connector: { id: 'conn-pc-2', machineName: 'COUNTER-2' } }
+  });
+  const scanned = await request('/api/owner/printers/scan', { cookie: owner });
+  const names = scanned.body.map(p => p.name);
+  assert.ok(names.includes('PC1 Extra') && names.includes('PC2 Extra'), 'scanned printers from multiple PCs are merged');
+
+  const list = await request('/api/owner/devices', { cookie: owner });
+  assert.equal(list.body.filter(d => d.active).length, 2);
+
+  // Now simulate replacing COUNTER-1 with a new PC-3 (COUNTER-3) via replaceDeviceId
+  const pt3 = await request('/api/owner/connectors/pairing-token', { method: 'POST', cookie: owner });
+  assert.equal((await request('/api/owner/connectors/pair', {
+    method: 'POST', cookie: owner,
+    body: { connectorId: 'conn-pc-3', machineId: 'm-pc3', machineName: 'COUNTER-3', version: '3.1.0', pairingToken: pt3.body.pairingToken }
+  })).status, 200);
+
+  const d3 = await request('/api/owner/printers/autoconnect', {
+    method: 'POST', cookie: owner,
+    body: { name: 'HP LaserJet 1020', connectorId: 'conn-pc-3', machineName: 'COUNTER-3', replaceDeviceId: d1.body.id }
+  });
+  assert.equal(d3.status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: d3.body.token })).status, 200);
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: d1.body.token })).status, 401, 'old COUNTER-1 device is deactivated');
+  assert.equal((await request('/api/device/heartbeat', { method: 'POST', token: d2.body.token })).status, 200, 'COUNTER-2 stays active');
+
+  // COUNTER-1 connector is automatically revoked because it has no remaining active printers, and its scanned list is cleared
+  const conns = (await request('/api/owner/connectors', { cookie: owner })).body.connectors;
+  assert.equal(conns.find(c => c.id === 'conn-pc-1').status, 'revoked');
+  assert.equal(conns.find(c => c.id === 'conn-pc-2').status, 'active');
+  assert.equal(conns.find(c => c.id === 'conn-pc-3').status, 'active');
+
+  const scannedAfter = (await request('/api/owner/printers/scan', { cookie: owner })).body.map(p => p.name);
+  assert.equal(scannedAfter.includes('PC1 Extra'), false, 'retired PC scanned printers are removed');
+  assert.equal(scannedAfter.includes('PC2 Extra'), true, 'active PC2 scanned printers remain');
+});
+
+test('printer-connect UI end-to-end: cross-shop transfer, broken-state recovery, rollback, and disconnect', async t => {
+  const { upsertPrinter, removePrinter, normalizeConfig } = await import('../connector/config.js');
+  const { createServer } = await import('node:http');
+  const db = await openDatabase({ url: null, path: ':memory:' });
+  const service = await createApp({ database: db });
+  const srv = service.app.listen(0, '127.0.0.1');
+  await new Promise(r => srv.once('listening', r));
+  const serverBase = `http://127.0.0.1:${srv.address().port}`;
+
+  // Simulated Windows connector backed by real connector/config.js + real createBridgeHandler
+  let cfg = normalizeConfig({ ConnectorId: 'ui-conn-1', Url: serverBase });
+  let shopId = null;
+  let shopName = null;
+  let workers = new Map();
+  let failNextBridgePair = false;
+  const bridgeHandler = createBridgeHandler({
+    state: () => {
+      const list = [...workers.values()];
+      return {
+        base: cfg.Url || serverBase,
+        connectorId: cfg.ConnectorId,
+        connectorVersion: '3.1.1',
+        machineId: 'ui-m1',
+        machineName: 'SHOP-UI-PC',
+        shopId,
+        shopName,
+        lastHeartbeatAt: list[0]?.lastHeartbeatAt || null,
+        lastScanAt: new Date().toISOString(),
+        lastScanError: null,
+        linked: list.some(w => !w.authFailed),
+        needsRelink: list.length > 0 && list.every(w => w.authFailed),
+        printer: list[0]?.name || '',
+        linkedPrinters: list.map(w => ({ name: w.name, authFailed: w.authFailed }))
+      };
+    },
+    printers: async () => [{ name: 'HP LaserJet 1020', portName: 'USB001', driverName: 'HP LaserJet 1020', connectionType: 'Wired USB Cable', isWired: true, isWifi: false, isDefault: true, color: false, duplex: false, windowsState: 'ready', windowsBlocking: false, verified: true, paperSizes: ['A4'] }],
+    drivers: async () => [],
+    pair: async ({ url, token, printer, shopId: reqShopId, shopName: reqShopName, replace = false }) => {
+      if (failNextBridgePair) { failNextBridgePair = false; throw Object.assign(new Error('Simulated bridge failure'), { status: 500 }); }
+      const beatRes = await fetch(url + '/api/device/heartbeat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connectorId: cfg.ConnectorId, machineName: 'SHOP-UI-PC', version: '3.1.1' })
+      });
+      const beat = await beatRes.json();
+      if (!beatRes.ok) throw Object.assign(new Error(beat.error || 'Rejected'), { status: 400 });
+      const resShopId = beat.shopId || reqShopId;
+      const resShopName = beat.shopName || reqShopName;
+      cfg = upsertPrinter(cfg, { url, name: printer, token, shopId: resShopId, shopName: resShopName, replace });
+      if (replace || (shopId && resShopId && shopId !== resShopId)) workers.clear();
+      shopId = resShopId;
+      shopName = resShopName;
+      workers.set(printer.toLowerCase(), { name: printer, token, authFailed: false, lastHeartbeatAt: new Date().toISOString() });
+      return { printer, shopId, shopName };
+    },
+    unpair: async ({ printer }) => {
+      workers.delete(printer.toLowerCase());
+      cfg = removePrinter(cfg, printer);
+      if (!cfg.Printers.length) { shopId = null; shopName = null; }
+      return { printer, remaining: workers.size };
+    },
+    release: async () => {
+      const active = [...workers.values()].find(w => !w.authFailed);
+      if (active) {
+        await fetch(serverBase + '/api/device/release', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${active.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ connectorId: cfg.ConnectorId })
+        }).catch(() => {});
+      }
+      workers.clear();
+      shopId = null;
+      shopName = null;
+      cfg = normalizeConfig({ ...cfg, Printers: [], ShopId: null, ShopName: null, Token: '', Printer: '' });
+      return { released: true };
+    }
+  });
+  const bridgeSrv = createServer(bridgeHandler);
+  await new Promise(r => bridgeSrv.listen(0, '127.0.0.1', r));
+  const bridgeBase = `http://127.0.0.1:${bridgeSrv.address().port}`;
+  const { stopUpdates } = await import('../public/live.js');
+  t.after(async () => {
+    stopUpdates();
+    await new Promise(r => bridgeSrv.close(r));
+    await new Promise(r => srv.close(r));
+    await service.close();
+  });
+
+  // Minimal DOM + browser globals shim to execute real public/printer-connect.js
+  function parseAttrs(str) {
+    const attrs = {};
+    const re = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+    let m;
+    while ((m = re.exec(str))) attrs[m[1]] = m[2] ?? '';
+    return attrs;
+  }
+  class FakeEl {
+    constructor(tag, attrs = {}) {
+      this.tagName = tag.toUpperCase();
+      this.attrs = attrs;
+      this.dataset = {};
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          this.dataset[camel] = v;
+        }
+      }
+      this.id = attrs.id || '';
+      this.disabled = 'disabled' in attrs;
+      this.textContent = '';
+      this.listeners = {};
+    }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    set onclick(fn) { this.listeners.click = fn ? [fn] : []; }
+    async click() {
+      const ev = { currentTarget: this, target: this, preventDefault() {} };
+      for (const fn of (this.listeners.click || [])) await fn(ev);
+    }
+  }
+  let currentHtml = '';
+  let elements = [];
+  const doc = {
+    activeElement: null,
+    hidden: false,
+    body: {},
+    querySelectorAll(sel) {
+      const attrMatch = sel.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+      if (attrMatch) return elements.filter(el => attrMatch[1] in el.attrs);
+      return [];
+    },
+    querySelector(sel) {
+      if (sel.startsWith('#')) return elements.find(el => el.id === sel.slice(1)) || null;
+      return null;
+    },
+    getElementById(id) { return elements.find(el => el.id === id) || null; }
+  };
+  const prevGlobals = {
+    document: globalThis.document,
+    location: globalThis.location,
+    confirm: globalThis.confirm,
+    fetch: globalThis.fetch
+  };
+  let confirmAnswer = true;
+  let activeCookie = '';
+  const notices = [];
+  const origFetch = prevGlobals.fetch;
+  globalThis.document = doc;
+  globalThis.location = { origin: serverBase };
+  globalThis.confirm = () => confirmAnswer;
+  globalThis.fetch = (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith('http://127.0.0.1:17631')) {
+      return origFetch(bridgeBase + target.slice('http://127.0.0.1:17631'.length), {
+        ...init,
+        headers: { ...(init.headers || {}), Origin: serverBase }
+      });
+    }
+    return origFetch(url, init);
+  };
+  t.after(() => {
+    globalThis.document = prevGlobals.document;
+    globalThis.location = prevGlobals.location;
+    globalThis.confirm = prevGlobals.confirm;
+    globalThis.fetch = prevGlobals.fetch;
+  });
+
+  const api = async (path, { method = 'GET', body } = {}) => {
+    const res = await origFetch(serverBase + path, {
+      method,
+      headers: {
+        Origin: serverBase,
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(activeCookie ? { Cookie: activeCookie } : {})
+      },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || 'Failed'), { status: res.status, details: data });
+    return data;
+  };
+  const escape = v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const workspace = html => {
+    currentHtml = html;
+    elements = [];
+    const tagRe = /<(button|input|form)\b([^>]*)>/gi;
+    let m;
+    while ((m = tagRe.exec(html))) elements.push(new FakeEl(m[1], parseAttrs(m[2])));
+  };
+  const notify = msg => notices.push(msg);
+
+  const { renderPrinterConnectPage } = await import('../public/printer-connect.js');
+
+  // 1. Login as Shop 1 and connect HP LaserJet 1020 via UI
+  const l1 = await origFetch(serverBase + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: serverBase },
+    body: JSON.stringify({ email: 'owner@smartprint.local', password: 'SmartPrintDemo!2026' })
+  });
+  activeCookie = l1.headers.get('set-cookie').split(';')[0];
+
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  let connectBtn = elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled);
+  assert.ok(connectBtn, 'Shop 1 sees enabled Connect button');
+  await connectBtn.click();
+  assert.equal(cfg.ShopId, 'shop-demo');
+  assert.equal(cfg.Printers.length, 1);
+
+  // 2. Register & sign in as Shop 2 ("Digital Store Two") on the same PC
+  await origFetch(serverBase + '/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: serverBase },
+    body: JSON.stringify({ email: 'ui-shop2@x.test', password: 'AnotherStrongPassword!2026', name: 'Digital Store Two', location: 'Market Road', acceptTerms: true })
+  });
+  const l2 = await origFetch(serverBase + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: serverBase },
+    body: JSON.stringify({ email: 'ui-shop2@x.test', password: 'AnotherStrongPassword!2026' })
+  });
+  activeCookie = l2.headers.get('set-cookie').split(';')[0];
+
+  // Opening Printers on Shop 2 shows ownership conflict banner and disables Connect
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  assert.match(currentHtml, /Connector ownership conflict/);
+  assert.match(currentHtml, /Campus Print Studio/);
+  const releaseBtn = doc.getElementById('pc-release-transfer');
+  assert.ok(releaseBtn);
+  assert.equal(elements.find(e => 'data-pc-connect' in e.attrs).disabled, true);
+
+  // Clicking "Release & Pair to This Shop" transfers ownership and unblocks Connect
+  confirmAnswer = true;
+  await releaseBtn.click();
+  assert.equal(cfg.Printers.length, 0);
+  assert.equal(shopId, null);
+  connectBtn = elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled);
+  assert.ok(connectBtn, 'Connect is enabled after Release & Pair');
+
+  // If local bridge /pair fails on Connect, newly created Shop 2 device row is rolled back
+  failNextBridgePair = true;
+  await connectBtn.click();
+  assert.equal((await api('/api/owner/devices')).filter(d => d.active).length, 0, 'failed bridge pair rolls back device row');
+
+  // Connecting succeeds on retry
+  connectBtn = elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled);
+  await connectBtn.click();
+  const shop2Devs = await api('/api/owner/devices');
+  assert.equal(shop2Devs.filter(d => d.active).length, 1);
+  assert.equal(shopName, 'Digital Store Two');
+
+  // 3. Simulate pre-fix broken state: local settings.json wiped while server still owns ui-conn-1 under Shop 2
+  workers.clear();
+  shopId = null;
+  shopName = null;
+  cfg = normalizeConfig({ ConnectorId: 'ui-conn-1', Url: serverBase, Printers: [] });
+
+  // Switch back to Shop 1: page load immediately detects server-side conflict via ?connectorId=
+  activeCookie = l1.headers.get('set-cookie').split(';')[0];
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  assert.match(currentHtml, /Digital Store Two/);
+  assert.ok(doc.getElementById('pc-release-transfer'));
+
+  // Release & connect Shop 1 cleanly
+  await doc.getElementById('pc-release-transfer').click();
+  await elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled).click();
+  assert.equal(cfg.ShopId, 'shop-demo');
+
+  // 4. Test direct Connect 409 recovery path (e.g., if Shop 2 page was loaded before Shop 1 paired, then Shop 2 clicks Connect)
+  // Simulate Shop 2 having loaded page when connector was unowned, while Shop 1 now owns ui-conn-1
+  const pt2direct = await api('/api/owner/connectors/pairing-token', { method: 'POST' }); // Shop 1 is active
+  void pt2direct;
+  workers.clear(); shopId = null; shopName = null;
+  cfg = normalizeConfig({ ConnectorId: 'ui-conn-1', Url: serverBase, Printers: [] });
+  activeCookie = l2.headers.get('set-cookie').split(';')[0];
+  // Temporarily make ?connectorId check return null on render by hiding connectorId during render? No, easier:
+  // Render Shop 2 while ui-conn-1 is revoked, then Shop 1 pairs ui-conn-1 behind the scenes, then Shop 2 clicks Connect!
+  await api('/api/owner/connectors/pair', { method: 'POST', body: { connectorId: 'ui-conn-1', pairingToken: (await api('/api/owner/connectors/pairing-token', { method: 'POST' })).pairingToken, transfer: true } });
+  await api('/api/owner/connectors/release', { method: 'POST', body: { connectorId: 'ui-conn-1' } });
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  let staleConnectBtn = elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled);
+  assert.ok(staleConnectBtn);
+  // Now Shop 1 pairs ui-conn-1 in the background before Shop 2 clicks Connect
+  activeCookie = l1.headers.get('set-cookie').split(';')[0];
+  await api('/api/owner/connectors/pair', { method: 'POST', body: { connectorId: 'ui-conn-1', pairingToken: (await api('/api/owner/connectors/pairing-token', { method: 'POST' })).pairingToken } });
+  // Clicking Cancel aborts cleanly, re-renders, and detects the new conflict banner
+  activeCookie = l2.headers.get('set-cookie').split(';')[0];
+  confirmAnswer = false;
+  await staleConnectBtn.click();
+  assert.equal((await api('/api/owner/devices')).filter(d => d.active).length, 0, 'cancelling transfer does not connect');
+  assert.ok(doc.getElementById('pc-release-transfer'), 're-render after cancel surfaces the conflict banner');
+
+  // Repeat stale-tab race with confirmAnswer = true to verify direct Connect 409 recovery path
+  await api('/api/owner/connectors/pair', { method: 'POST', body: { connectorId: 'ui-conn-1', pairingToken: (await api('/api/owner/connectors/pairing-token', { method: 'POST' })).pairingToken, transfer: true } });
+  await api('/api/owner/connectors/release', { method: 'POST', body: { connectorId: 'ui-conn-1' } });
+  await renderPrinterConnectPage({ api, workspace, escape, notify });
+  staleConnectBtn = elements.find(e => 'data-pc-connect' in e.attrs && !e.disabled);
+  assert.ok(staleConnectBtn);
+  activeCookie = l1.headers.get('set-cookie').split(';')[0];
+  await api('/api/owner/connectors/pair', { method: 'POST', body: { connectorId: 'ui-conn-1', pairingToken: (await api('/api/owner/connectors/pairing-token', { method: 'POST' })).pairingToken } });
+  activeCookie = l2.headers.get('set-cookie').split(';')[0];
+  confirmAnswer = true;
+  await staleConnectBtn.click();
+  const shop2Id = (await api('/api/owner/connectors')).shop.id;
+  assert.equal(cfg.ShopId, shop2Id, 'direct Connect 409 recovery transfers and connects to Shop 2');
+
+  // Disconnect last printer via UI revokes connector and clears local ShopId
+  const discBtn = elements.find(e => 'data-pc-disconnect' in e.attrs);
+  assert.ok(discBtn);
+  await discBtn.click();
+  assert.equal(cfg.ShopId, null);
+  assert.equal(cfg.Printers.length, 0);
+  assert.equal((await api('/api/owner/connectors')).connectors[0].status, 'revoked');
+});
+
+test('Windows integration: real getWindowsPrinters and probePrinterCapabilities on win32', { skip: process.platform !== 'win32' }, async () => {
+  const printers = await getWindowsPrinters();
+  assert.ok(Array.isArray(printers));
+  if (printers.length > 0) {
+    assert.ok(printers[0].Name);
+    const caps = await probePrinterCapabilities(printers.slice(0, 2).map(p => p.Name));
+    assert.ok(caps instanceof Map);
+  }
+});

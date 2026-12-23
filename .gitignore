@@ -6,6 +6,7 @@ node_modules/
 .data/
 *.log
 test-output/
+dist/
 scratch/
 public/vendor/
 .vercel/
@@ -17,3 +18,7 @@ connector/*.xml
 Thumbs.db
 .vscode/
 .idea/
+
+# Documents & Presentations
+*.docx
+*.pptx

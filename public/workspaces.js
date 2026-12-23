@@ -1,540 +1,9 @@
 import { watchUpdates } from './live.js';
 import { icon } from './ui.js';
-export async function paymentsPage({ api, workspace, escape, notify }) {
-  const saved = await api('/api/owner/payments');
-  workspace(`<div class="workhead"><div><h1>Your shop’s UPI payments</h1><p class="muted">Receive payments directly through your PhonePe, Google Pay, Paytm or bank UPI ID.</p></div></div><section class="panel"><p class="notice-inline">${saved ? 'UPI is configured for your shop. Customers can pay your account using their preferred UPI app.' : 'Add your shop’s UPI ID to enable QR payments at customer checkout.'}</p><form id="upi-settings"><label class="field">Shop UPI ID<input name="upi_id" placeholder="yourname@bank" autocapitalize="none" spellcheck="false" value="${escape(saved?.upi_id || '')}" required maxlength="264"></label><label class="field">Account holder’s name<input name="payee" value="${escape(saved?.payee || '')}" required maxlength="100"></label><p class="muted">Copy the UPI ID linked to your shop’s receiving account from your payment app. Enter the account name customers should check before paying. Never enter a UPI PIN, OTP or password here.</p><button class="primary">Save UPI details</button></form><p class="muted">SmartPrint generates an order-specific QR with your UPI ID and the exact amount. No payment gateway account is required. Check the credit in your own bank or UPI app before confirming payment. A customer’s reference or screenshot is not payment verification.</p></section>`, 'payments');
-  document.querySelector('#upi-settings').onsubmit = async event => { event.preventDefault(); const button = event.submitter; button.disabled = true; try { await api('/api/owner/payments', { method: 'PUT', body: Object.fromEntries(new FormData(event.target)) }); notify('UPI details saved. Existing orders keep their original payment account.'); await paymentsPage({ api, workspace, escape, notify }); } catch (error) { notify(error.message); } finally { button.disabled = false; } };
-}
-const CONNECTOR = 'http://127.0.0.1:17631';
-async function connectorCall(path, { method = 'GET', body } = {}) {
-  const response = await fetch(CONNECTOR + path, {
-    method,
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(method === 'GET' ? 25000 : 40000)
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error || `Connector error (${response.status}).`), { status: response.status, data });
-  return data;
-}
-const isOnline = d => Boolean(d?.active && d.heartbeat && Date.now() - Date.parse(d.heartbeat) < 180000);
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-let freshScan = false;
-let autoRefreshEnabled = true;
-let showVirtualPrinters = false;
-let lastScanTimestamp = null;
-let discoveryError = null;
-let scanInProgress = false;
-
-function formatRelTime(iso) {
-  if (!iso) return 'Never';
-  const diff = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
-  if (Number.isNaN(diff)) return 'Never';
-  if (diff < 10) return 'Just now';
-  if (diff < 60) return `${diff}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return new Date(iso).toLocaleDateString();
-}
-
-function statusMeta(status, isOnlineConn, isPaused) {
-  if (isPaused) return { label: 'Paused', cls: 'st-paused', dot: 'dot-paused' };
-  const s = String(status || 'Unknown');
-  if (!isOnlineConn && s !== 'Ready') return { label: 'Offline', cls: 'st-offline', dot: 'dot-offline' };
-  if (/ready/i.test(s)) return { label: 'Ready', cls: 'st-ready', dot: 'dot-online' };
-  if (/printing|busy|processing|warming/i.test(s)) return { label: s, cls: 'st-busy', dot: 'dot-busy' };
-  if (/offline/i.test(s)) return { label: 'Offline', cls: 'st-offline', dot: 'dot-offline' };
-  if (/paused/i.test(s)) return { label: 'Paused', cls: 'st-paused', dot: 'dot-paused' };
-  if (/error|attention|jam|paper|door|toner/i.test(s)) return { label: s, cls: 'st-error', dot: 'dot-error' };
-  return { label: s, cls: 'st-unknown', dot: 'dot-offline' };
-}
-
-function connBadge(type) {
-  const t = String(type || 'Local Spooler');
-  if (/usb/i.test(t)) return { label: 'USB', cls: 'conn-usb' };
-  if (/wi-?fi/i.test(t)) return { label: 'Wi-Fi', cls: 'conn-wifi' };
-  if (/ethernet|lan/i.test(t)) return { label: 'Ethernet', cls: 'conn-lan' };
-  if (/tcp|ip/i.test(t)) return { label: 'TCP/IP', cls: 'conn-tcp' };
-  if (/shared/i.test(t)) return { label: 'Shared', cls: 'conn-shared' };
-  if (/virtual|pdf/i.test(t)) return { label: 'Virtual', cls: 'conn-virtual' };
-  return { label: t, cls: 'conn-other' };
-}
-
-function mergePrinterCatalog(localPrinters, devices, reported) {
-  const byName = new Map();
-  for (const p of localPrinters || []) {
-    byName.set(p.name.toLowerCase(), { local: p, device: null, source: 'windows' });
-  }
-  for (const p of reported || []) {
-    const key = p.name.toLowerCase();
-    if (!byName.has(key)) byName.set(key, { local: p, device: null, source: 'reported' });
-  }
-  for (const d of devices || []) {
-    const key = (d.windows_queue_name || d.name).toLowerCase();
-    const existing = byName.get(key);
-    if (existing) existing.device = d;
-    else byName.set(key, { local: null, device: d, source: 'smartprint' });
-  }
-  return Array.from(byName.values());
-}
-
-export async function printersPage({ api, workspace, escape, notify }) {
-  scanInProgress = true;
-  let devices = [], reported = [], pc = null;
-  discoveryError = null;
-  try {
-    const query = freshScan ? `/status?fresh=1${showVirtualPrinters ? '&virtual=1' : ''}` : `/status${showVirtualPrinters ? '?virtual=1' : ''}`;
-    [devices, reported, pc] = await Promise.all([
-      api('/api/owner/devices'),
-      api('/api/owner/printers/scan').catch(() => []),
-      connectorCall(query).catch(err => { discoveryError = err.message || 'Local connector unreachable'; return null; })
-    ]);
-    if (pc) {
-      lastScanTimestamp = pc.lastScanAt || new Date().toISOString();
-      if (pc.lastScanError) discoveryError = pc.lastScanError;
-    }
-  } finally {
-    freshScan = false;
-    scanInProgress = false;
-  }
-
-  const activeDevices = devices.filter(d => d.active);
-  const catalog = mergePrinterCatalog(pc?.printers || [], activeDevices, reported);
-  const totalDetected = (pc?.printers?.length || reported.length || activeDevices.length);
-  const connectedCount = activeDevices.length;
-  const readyCount = activeDevices.filter(d => isOnline(d) && !d.is_paused && d.operational_status !== 'Offline' && d.operational_status !== 'Error').length;
-  const offlineCount = catalog.filter(item => {
-    if (item.device) return !isOnline(item.device) || item.device.operational_status === 'Offline';
-    return item.local?.status === 'Offline' || item.local?.workOffline;
-  }).length;
-  const attentionCount = catalog.filter(item => {
-    const st = item.device ? item.device.operational_status : (item.local?.operationalStatus || item.local?.status);
-    return item.device?.is_paused || /error|attention|paused|jam|paper|toner/i.test(String(st || ''));
-  }).length;
-  const latestHeartbeat = activeDevices.map(d => d.heartbeat).filter(Boolean).sort().reverse()[0] || null;
-  const connectorOnline = Boolean(pc);
-
-  const overviewHtml = `<section class="pc-overview-grid" aria-label="Printer overview">
-    <div class="pc-kpi"><span class="pc-kpi-label">Detected</span><strong class="pc-kpi-val">${totalDetected}</strong></div>
-    <div class="pc-kpi"><span class="pc-kpi-label">Connected</span><strong class="pc-kpi-val">${connectedCount}</strong></div>
-    <div class="pc-kpi pc-kpi-ok"><span class="pc-kpi-label">Ready</span><strong class="pc-kpi-val">${readyCount}</strong></div>
-    <div class="pc-kpi"><span class="pc-kpi-label">Offline</span><strong class="pc-kpi-val">${offlineCount}</strong></div>
-    <div class="pc-kpi ${attentionCount ? 'pc-kpi-warn' : ''}"><span class="pc-kpi-label">Attention</span><strong class="pc-kpi-val">${attentionCount}</strong></div>
-    <div class="pc-kpi pc-kpi-conn">
-      <span class="pc-kpi-label">Windows Connector</span>
-      <div class="pc-conn-status">
-        <span class="live-dot ${connectorOnline ? 'dot-online' : 'dot-offline'}"></span>
-        <strong>${connectorOnline ? `Online · v${escape(pc.connectorVersion || '2.1')}` : 'Offline'}</strong>
-      </div>
-      <span class="pc-kpi-sub">${connectorOnline ? `${escape(pc.machineName || 'Shop PC')} · ${formatRelTime(latestHeartbeat)}` : 'Run install-connector-task.bat'}</span>
-    </div>
-  </section>`;
-
-  const discoveryHtml = `<section class="pc-discovery-bar">
-    <div class="pc-discovery-left">
-      <button class="secondary small" id="manual-refresh" ${scanInProgress ? 'disabled' : ''}>${icon('refresh')} <span>Refresh Status</span></button>
-      <label class="pc-toggle"><input type="checkbox" id="toggle-autorefresh" ${autoRefreshEnabled ? 'checked' : ''}><span>Auto-refresh (5s)</span></label>
-      <label class="pc-toggle"><input type="checkbox" id="toggle-virtual" ${showVirtualPrinters ? 'checked' : ''}><span>Show virtual queues</span></label>
-    </div>
-    <div class="pc-discovery-right">
-      <span class="muted small">Last scan: ${lastScanTimestamp ? escape(formatRelTime(lastScanTimestamp)) : 'Not scanned yet'}</span>
-    </div>
-  </section>
-  ${!pc ? `<section class="pc-alert pc-alert-info">
-    <div class="pc-alert-body">
-      <strong>Windows Connector not detected on this computer</strong>
-      <p class="muted small">Open this page on the Windows PC connected to your printers and run <code>scripts\\install-connector-task.bat</code> once. ${discoveryError ? `Detail: ${escape(discoveryError)}` : ''}</p>
-    </div>
-    <button class="secondary small" id="retry-discovery">Retry Discovery</button>
-  </section>` : pc.needsRelink ? `<section class="pc-alert pc-alert-warn">
-    <div class="pc-alert-body"><strong>Connector authentication expired</strong><p class="muted small">Click Connect on a printer below to issue a fresh device key.</p></div>
-  </section>` : ''}`;
-
-  const renderCard = ({ local, device }) => {
-    const name = device?.name || local?.name || 'Unnamed Printer';
-    const queueName = local?.name || device?.windows_queue_name || name;
-    const driver = local?.driverName || device?.driver_name || 'Windows Driver';
-    const port = local?.portName || device?.port_name || 'Unknown';
-    const connType = local?.connectionType || device?.connection_type || 'Local Spooler';
-    const conn = connBadge(connType);
-    const mfg = local?.manufacturer || device?.manufacturer;
-    const model = local?.model || device?.model;
-    const subtitle = [mfg, model].filter(Boolean).join(' ') || driver;
-    const isWinDefault = Boolean(local?.isDefault || device?.is_windows_default);
-    const isShopDefault = Boolean(device?.is_default);
-    const color = device ? Boolean(device.color) : Boolean(local?.color);
-    const duplex = device ? Boolean(device.duplex) : Boolean(local?.duplex);
-    const papers = (local?.paperSizes?.length ? local.paperSizes : device?.paper_sizes) || [];
-    const connected = Boolean(device && device.active);
-    const online = connected && isOnline(device);
-    const opStatus = local ? (local.operationalStatus || local.status) : (device?.operational_status || (online ? 'Ready' : 'Offline'));
-    const st = statusMeta(opStatus, connected ? online : (local?.status !== 'Offline'), Boolean(device?.is_paused));
-
-    return `<article class="pc-card ${connected ? (online ? 'pc-card-connected' : 'pc-card-offline') : ''}" data-printer-name="${escape(queueName)}" data-device-id="${escape(device?.id || '')}">
-      <div class="pc-card-head">
-        <div class="pc-card-icon ${conn.cls}">${icon('printer')}</div>
-        <div class="pc-card-title-wrap">
-          <div class="pc-card-title-row">
-            <strong>${escape(name)}</strong>
-            ${isShopDefault ? '<span class="pc-badge pc-badge-blue">Default</span>' : ''}
-            ${isWinDefault ? '<span class="pc-badge pc-badge-neutral">Win Default</span>' : ''}
-          </div>
-          <span class="pc-card-sub">${escape(subtitle)}</span>
-        </div>
-        <span class="pc-status-pill ${st.cls}"><span class="live-dot ${st.dot}"></span>${escape(st.label)}</span>
-      </div>
-
-      <div class="pc-card-specs">
-        <span class="pc-conn-pill ${conn.cls}">${escape(conn.label)}</span>
-        <span class="pc-spec-chip">${color ? 'Colour' : 'Monochrome'}</span>
-        <span class="pc-spec-chip">${duplex ? 'Auto Duplex' : 'Single-sided'}</span>
-        ${papers.length ? `<span class="pc-spec-chip" title="${escape(papers.join(', '))}">${escape(papers.slice(0, 2).join(', '))}${papers.length > 2 ? ` +${papers.length - 2}` : ''}</span>` : ''}
-      </div>
-
-      <div class="pc-card-meta">
-        <div><span>Port</span><strong>${escape(port)}</strong></div>
-        <div><span>Driver</span><strong>${escape(driver)}</strong></div>
-        <div><span>SmartPrint</span><strong>${connected ? (online ? 'Connected & Online' : 'Connected (Offline)') : 'Not Connected'}</strong></div>
-        <div><span>Last Comm</span><strong>${formatRelTime(device?.heartbeat || device?.last_status_check || lastScanTimestamp)}</strong></div>
-      </div>
-
-      <div class="pc-card-actions">
-        ${!connected ? `
-          <div class="pc-actions-primary">
-            <button class="primary small" data-connect-local="${escape(queueName)}" ${!pc || local?.isVirtual ? (local?.isVirtual ? 'disabled title="Virtual PDF/XPS printers cannot print physical paper"' : 'disabled title="Start Windows Connector on this PC"') : ''}>Connect Printer</button>
-            <button class="secondary small" data-configure-local="${escape(queueName)}">Details</button>
-          </div>
-          ${pc && !isWinDefault ? `<div class="pc-actions-secondary"><button class="pc-link-btn" data-win-default="${escape(queueName)}">Set Win Default</button></div>` : ''}
-        ` : `
-          <div class="pc-actions-primary">
-            <button class="primary small" data-test-print="${device.id}" ${online && !device.is_paused ? '' : 'disabled title="Printer must be online and unpaused"'}>Test Print</button>
-            <button class="secondary small" data-configure-device="${device.id}">Configure</button>
-            <button class="secondary small" data-diagnostics="${device.id}">Diagnostics</button>
-          </div>
-          <div class="pc-actions-secondary">
-            ${!isShopDefault ? `<button class="pc-link-btn" data-set-default="${device.id}">Set Default</button>` : ''}
-            <button class="pc-link-btn" data-pause="${device.id}">${device.is_paused ? 'Resume' : 'Pause'}</button>
-            <button class="pc-link-btn" data-refresh-one="${device.id}">Refresh</button>
-            <button class="pc-link-btn pc-link-danger" data-revoke="${device.id}" data-queue-name="${escape(queueName)}">Disconnect</button>
-          </div>
-        `}
-      </div>
-      <div class="pc-test-status" data-test-status="${escape(device?.id || '')}" hidden></div>
-    </article>`;
-  };
-
-  workspace(`
-    <div class="workhead">
-      <div>
-        <h1>Printer Connect Setup</h1>
-        <p class="muted">Real-time Windows printer discovery, driver capabilities, and SmartPrint shop binding.</p>
-      </div>
-      <div class="actions">
-        <button class="primary small" id="rescan-printers" ${scanInProgress ? 'disabled' : ''}>${icon('refresh')} <span>${scanInProgress ? 'Scanning...' : 'Scan Printers'}</span></button>
-      </div>
-    </div>
-
-    ${overviewHtml}
-    ${discoveryHtml}
-
-    <section class="panel">
-      <div class="panel-heading">
-        <div>
-          <h2>Printers (${catalog.length})</h2>
-          <p class="muted small">All Windows-installed queues and SmartPrint-connected devices on your shop network.</p>
-        </div>
-      </div>
-      ${catalog.length
-        ? `<div class="pc-cards-grid">${catalog.map(renderCard).join('')}</div>`
-        : `<div class="empty-scanned-notice">
-            <strong>No printers detected</strong>
-            <p class="muted small">Connect a USB, Wi-Fi, Ethernet, or shared printer in Windows, print a Windows test page, and click Scan Printers.</p>
-          </div>`}
-    </section>
-
-    <div class="pc-modal-backdrop" id="pc-modal" hidden>
-      <div class="pc-modal" role="dialog" aria-modal="true" aria-labelledby="pc-modal-title">
-        <div class="pc-modal-head">
-          <h3 id="pc-modal-title">Printer Details</h3>
-          <button type="button" class="icon-button" id="pc-modal-close" aria-label="Close">${icon('cross')}</button>
-        </div>
-        <div class="pc-modal-body" id="pc-modal-body"></div>
-      </div>
-    </div>
-  `, 'printers');
-
-  const rerender = () => printersPage({ api, workspace, escape, notify });
-  const modal = document.querySelector('#pc-modal');
-  const modalTitle = document.querySelector('#pc-modal-title');
-  const modalBody = document.querySelector('#pc-modal-body');
-  const closeModal = () => { if (modal) modal.hidden = true; };
-  document.querySelector('#pc-modal-close')?.addEventListener('click', closeModal);
-  modal?.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-
-  document.querySelector('#rescan-printers')?.addEventListener('click', () => { freshScan = true; rerender(); });
-  document.querySelector('#manual-refresh')?.addEventListener('click', () => { freshScan = true; rerender(); });
-  document.querySelector('#retry-discovery')?.addEventListener('click', () => { freshScan = true; rerender(); });
-  document.querySelector('#toggle-autorefresh')?.addEventListener('change', e => { autoRefreshEnabled = e.target.checked; rerender(); });
-  document.querySelector('#toggle-virtual')?.addEventListener('change', e => { showVirtualPrinters = e.target.checked; freshScan = true; rerender(); });
-
-  document.querySelectorAll('[data-connect-local]').forEach(btn => btn.onclick = async () => {
-    const queueName = btn.dataset.connectLocal;
-    const local = (pc?.printers || []).find(p => p.name === queueName);
-    if (!local) return notify('Printer not found in local Windows scan. Click Scan Printers.');
-    const replace = pc.linked && !pc.linkedHere;
-    if (replace && !confirm(`This PC's connector currently prints for ${pc.server}. Move it to this shop?`)) return;
-    btn.disabled = true;
-    btn.textContent = 'Connecting...';
-    try {
-      const linked = await api('/api/owner/printers/autoconnect', {
-        method: 'POST',
-        body: {
-          name: local.name,
-          windowsQueueName: local.name,
-          driverName: local.driverName,
-          portName: local.portName,
-          connectionType: local.connectionType,
-          manufacturer: local.manufacturer,
-          model: local.model,
-          paperSizes: local.paperSizes,
-          resolution: local.resolution,
-          isWindowsDefault: local.isDefault,
-          deviceStatus: local.operationalStatus || local.status,
-          connectorId: pc.connectorId,
-          machineName: pc.machineName,
-          color: Boolean(local.color),
-          duplex: Boolean(local.duplex)
-        }
-      });
-      await connectorCall('/pair', { method: 'POST', body: { url: location.origin, token: linked.token, printer: local.name, replace } });
-      let device;
-      for (let i = 0; i < 15 && !isOnline(device); i++) {
-        await sleep(800);
-        device = (await api('/api/owner/devices')).find(d => d.id === linked.id);
-      }
-      notify(isOnline(device) ? `${local.name} connected and online.` : `${local.name} linked. Waiting for connector heartbeat.`);
-    } catch (err) {
-      notify(err.message);
-    }
-    await rerender();
-  });
-
-  document.querySelectorAll('[data-win-default]').forEach(btn => btn.onclick = async () => {
-    btn.disabled = true;
-    try {
-      await connectorCall('/default-printer', { method: 'POST', body: { printer: btn.dataset.winDefault } });
-      notify(`${btn.dataset.winDefault} set as Windows default printer.`);
-      freshScan = true;
-      await rerender();
-    } catch (err) { notify(err.message); btn.disabled = false; }
-  });
-
-  document.querySelectorAll('[data-set-default]').forEach(btn => btn.onclick = async () => {
-    btn.disabled = true;
-    try {
-      await api(`/api/owner/devices/${btn.dataset.setDefault}/default`, { method: 'POST' });
-      notify('Default SmartPrint printer updated.');
-      await rerender();
-    } catch (err) { notify(err.message); btn.disabled = false; }
-  });
-
-  document.querySelectorAll('[data-refresh-one]').forEach(btn => btn.onclick = async () => {
-    btn.disabled = true;
-    freshScan = true;
-    await rerender();
-  });
-
-  document.querySelectorAll('[data-pause]').forEach(btn => btn.onclick = async () => {
-    btn.disabled = true;
-    try {
-      const res = await api(`/api/owner/devices/${btn.dataset.pause}/pause`, { method: 'POST' });
-      notify(res.is_paused ? 'Printer paused.' : 'Printer resumed.');
-      await rerender();
-    } catch (err) { notify(err.message); btn.disabled = false; }
-  });
-
-  document.querySelectorAll('[data-revoke]').forEach(btn => btn.onclick = async () => {
-    if (!confirm('Disconnect this printer from SmartPrint? Its Windows driver and queue will not be removed.')) return;
-    btn.disabled = true;
-    try {
-      await api(`/api/owner/devices/${btn.dataset.revoke}`, { method: 'DELETE' });
-      if (pc && btn.dataset.queueName) {
-        await connectorCall('/unpair', { method: 'POST', body: { printer: btn.dataset.queueName } }).catch(() => {});
-      }
-      notify('Printer disconnected from SmartPrint.');
-      await rerender();
-    } catch (err) { notify(err.message); btn.disabled = false; }
-  });
-
-  document.querySelectorAll('[data-test-print]').forEach(btn => btn.onclick = async () => {
-    const id = btn.dataset.testPrint;
-    const statusEl = document.querySelector(`[data-test-status="${id}"]`);
-    btn.disabled = true;
-    if (statusEl) { statusEl.hidden = false; statusEl.className = 'pc-test-status is-pending'; statusEl.textContent = 'Submitting test page...'; }
-    try {
-      const res = await api(`/api/owner/devices/${id}/test-print`, { method: 'POST' });
-      if (statusEl) statusEl.textContent = 'Queued for connector. Waiting for Windows Spooler...';
-      for (let i = 0; i < 20; i++) {
-        await sleep(1500);
-        const st = await api(`/api/owner/devices/${id}/test-print/${res.orderId}`).catch(() => null);
-        if (!st) break;
-        if (st.leaseState === 'submitted') {
-          if (statusEl) statusEl.textContent = 'Accepted by Windows Spooler. Sending to printer...';
-        } else if (st.status === 'awaiting_confirmation' || st.status === 'completed') {
-          if (statusEl) { statusEl.className = 'pc-test-status is-success'; statusEl.textContent = 'Sent to physical printer. Confirm paper output.'; }
-          break;
-        } else if (st.status === 'failed' || st.status === 'needs_review') {
-          if (statusEl) { statusEl.className = 'pc-test-status is-error'; statusEl.textContent = `Test print failed: ${st.detail || st.status}`; }
-          break;
-        }
-      }
-    } catch (err) {
-      if (statusEl) { statusEl.hidden = false; statusEl.className = 'pc-test-status is-error'; statusEl.textContent = err.message; }
-      notify(err.message);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  const openConfigModal = ({ device, local }) => {
-    const name = device?.name || local?.name || 'Printer';
-    const queue = local?.name || device?.windows_queue_name || name;
-    const driver = local?.driverName || device?.driver_name || 'Unknown';
-    const port = local?.portName || device?.port_name || 'Unknown';
-    const connType = local?.connectionType || device?.connection_type || 'Local Spooler';
-    const papers = (local?.paperSizes?.length ? local.paperSizes : device?.paper_sizes) || [];
-    const resolution = local?.resolution || device?.resolution;
-    const verified = Boolean(local?.verified);
-    const driverColor = local ? Boolean(local.color) : Boolean(device?.color);
-    const driverDuplex = local ? Boolean(local.duplex) : Boolean(device?.duplex);
-    const colorLocked = verified && !driverColor;
-    const duplexLocked = verified && !driverDuplex;
-
-    modalTitle.textContent = `Configure · ${name}`;
-    modalBody.innerHTML = `
-      <div class="pc-detail-grid">
-        <div><span>Windows Queue</span><strong>${escape(queue)}</strong></div>
-        <div><span>Driver</span><strong>${escape(driver)}</strong></div>
-        <div><span>Connection</span><strong>${escape(connType)}</strong></div>
-        <div><span>Port</span><strong>${escape(port)}</strong></div>
-        <div><span>Max Resolution</span><strong>${resolution ? `${resolution} DPI` : 'Driver default'}</strong></div>
-        <div><span>Windows Default</span><strong>${(local?.isDefault || device?.is_windows_default) ? 'Yes' : 'No'}</strong></div>
-      </div>
-      ${papers.length ? `<div class="pc-detail-papers"><span>Supported Paper Sizes</span><div class="pc-card-specs">${papers.map(p => `<span class="pc-spec-chip">${escape(p)}</span>`).join('')}</div></div>` : ''}
-      ${device ? `<form id="pc-config-form" class="pc-config-form">
-        <label class="field">Display Name<input name="name" value="${escape(device.name)}" required minlength="2" maxlength="100"></label>
-        <div class="pc-config-caps">
-          <label class="field">Colour Support
-            <select name="color" ${colorLocked ? 'disabled title="Windows driver reports monochrome-only"' : ''}>
-              <option value="false" ${!device.color ? 'selected' : ''}>Monochrome (B&W)</option>
-              <option value="true" ${device.color ? 'selected' : ''}>Full Colour</option>
-            </select>
-          </label>
-          <label class="field">Duplex Support
-            <select name="duplex" ${duplexLocked ? 'disabled title="Windows driver reports single-sided only"' : ''}>
-              <option value="false" ${!device.duplex ? 'selected' : ''}>One-sided only</option>
-              <option value="true" ${device.duplex ? 'selected' : ''}>Automatic two-sided</option>
-            </select>
-          </label>
-        </div>
-        ${(colorLocked || duplexLocked) ? '<p class="muted small">Hardware capabilities verified by the Windows driver cannot be overridden to unsupported modes.</p>' : ''}
-        <div class="pc-modal-actions">
-          <button type="submit" class="primary small">Save Configuration</button>
-          <button type="button" class="secondary small" id="pc-reset-detected">Use Driver Defaults</button>
-        </div>
-      </form>` : '<p class="muted small">Connect this printer to configure SmartPrint shop availability.</p>'}
-    `;
-    modal.hidden = false;
-    document.querySelector('#pc-config-form')?.addEventListener('submit', async e => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      try {
-        await api(`/api/owner/devices/${device.id}`, {
-          method: 'PATCH',
-          body: {
-            name: fd.get('name'),
-            color: (e.target.querySelector('[name=color]').value === 'true'),
-            duplex: (e.target.querySelector('[name=duplex]').value === 'true')
-          }
-        });
-        notify('Printer configuration saved.');
-        closeModal();
-        await rerender();
-      } catch (err) { notify(err.message); }
-    });
-    document.querySelector('#pc-reset-detected')?.addEventListener('click', async () => {
-      try {
-        await api(`/api/owner/devices/${device.id}`, { method: 'PATCH', body: { useDetected: true } });
-        notify('Restored driver-detected capabilities.');
-        closeModal();
-        await rerender();
-      } catch (err) { notify(err.message); }
-    });
-  };
-
-  document.querySelectorAll('[data-configure-device]').forEach(btn => btn.onclick = () => {
-    const device = activeDevices.find(d => d.id === btn.dataset.configureDevice);
-    const local = (pc?.printers || []).find(p => p.name.toLowerCase() === (device?.windows_queue_name || device?.name || '').toLowerCase());
-    if (device) openConfigModal({ device, local });
-  });
-  document.querySelectorAll('[data-configure-local]').forEach(btn => btn.onclick = () => {
-    const local = (pc?.printers || []).find(p => p.name === btn.dataset.configureLocal);
-    if (local) openConfigModal({ device: null, local });
-  });
-
-  document.querySelectorAll('[data-diagnostics]').forEach(btn => btn.onclick = () => {
-    const d = activeDevices.find(x => x.id === btn.dataset.diagnostics);
-    if (!d) return;
-    const diag = {
-      deviceId: d.id,
-      printerName: d.name,
-      windowsQueue: d.windows_queue_name || d.name,
-      connectorId: d.connector_id || pc?.connectorId || 'Unknown',
-      connectorVersion: d.connector_version || pc?.connectorVersion || 'Unknown',
-      machineName: d.machine_name || pc?.machineName || 'Unknown',
-      driver: d.driver_name || 'Unknown',
-      port: d.port_name || 'Unknown',
-      connectionType: d.connection_type || 'Unknown',
-      operationalStatus: d.operational_status,
-      queueDepth: d.queue_depth ?? 0,
-      lastHeartbeat: d.heartbeat || 'Never',
-      lastStatusCheck: d.last_status_check || 'Never',
-      lastError: d.last_error || 'None'
-    };
-    modalTitle.textContent = `Diagnostics · ${d.name}`;
-    modalBody.innerHTML = `
-      <div class="pc-detail-grid">
-        <div><span>Device ID</span><strong><code>${escape(diag.deviceId)}</code></strong></div>
-        <div><span>Connector ID</span><strong><code>${escape(diag.connectorId)}</code></strong></div>
-        <div><span>Connector Version</span><strong>${escape(diag.connectorVersion)}</strong></div>
-        <div><span>Machine Name</span><strong>${escape(diag.machineName)}</strong></div>
-        <div><span>Operational Status</span><strong>${escape(diag.operationalStatus)}</strong></div>
-        <div><span>Spooler Queue Depth</span><strong>${diag.queueDepth}</strong></div>
-        <div><span>Last Heartbeat</span><strong>${escape(diag.lastHeartbeat)}</strong></div>
-        <div><span>Last Status Check</span><strong>${escape(diag.lastStatusCheck)}</strong></div>
-      </div>
-      <div class="pc-detail-papers"><span>Last Error</span><p class="muted small">${escape(diag.lastError)}</p></div>
-      <div class="pc-modal-actions">
-        <button type="button" class="secondary small" id="pc-copy-diag">Copy Diagnostics JSON</button>
-      </div>
-    `;
-    modal.hidden = false;
-    document.querySelector('#pc-copy-diag')?.addEventListener('click', () => {
-      navigator.clipboard?.writeText(JSON.stringify(diag, null, 2));
-      notify('Diagnostics copied to clipboard.');
-    });
-  });
-
-  if (autoRefreshEnabled) {
-    const connectorState = () => connectorCall('/status?printers=0').then(s => ({ linked: s.linked, needsRelink: s.needsRelink, linkedHere: s.linkedHere, printer: s.printer })).catch(() => null);
-    const pcState = pc ? { linked: pc.linked, needsRelink: pc.needsRelink, linkedHere: pc.linkedHere, printer: pc.printer } : null;
-    watchUpdates(
-      () => Promise.all([api('/api/owner/devices'), api('/api/owner/printers/scan').catch(() => []), connectorState()]),
-      [devices, reported, pcState],
-      () => (!modal?.hidden || document.activeElement?.matches?.('input,select')) ? undefined : rerender(),
-      5000
-    );
-  }
+import { swrLoad } from './cache.js';
+export async function printersPage(ctx) {
+  const { renderPrinterConnectPage } = await import('./printer-connect.js');
+  return renderPrinterConnectPage(ctx);
 }
 
 
@@ -779,7 +248,32 @@ export async function securityPage({ api, mount, escape, notify, onVerified, onS
   }
 }
 
-export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh }) {
+let razorpayScriptPromise = null;
+function ensureRazorpayLoaded() {
+  if (typeof window !== 'undefined' && window.Razorpay) return Promise.resolve();
+  if (razorpayScriptPromise) return razorpayScriptPromise;
+  razorpayScriptPromise = new Promise((resolve, reject) => {
+    const existing = typeof document !== 'undefined' && document.querySelector('script[src="https://checkout.razorpay.com/v1/checkout.js"]');
+    if (existing) {
+      if (window.Razorpay) return resolve();
+      existing.addEventListener('load', resolve, { once: true });
+      existing.addEventListener('error', () => { razorpayScriptPromise = null; reject(new Error('Failed to load online payment gateway. Please check internet connection.')); }, { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = () => {
+      razorpayScriptPromise = null;
+      reject(new Error('Failed to load online payment gateway. Please check internet connection.'));
+    };
+    document.head.appendChild(script);
+  });
+  return razorpayScriptPromise;
+}
+
+export async function trackingPage({ api, mount, money, escape, receipt, notify, refresh, paymentMode, openCheckout, initialOrder = null, initialPaymentData = null }) {
   if (!receipt) {
     mount(`<main class="customer-order-shell" style="max-width: 580px; margin: 40px auto; padding: 24px;">
       <div style="text-align: center; margin-bottom: 24px;">
@@ -812,14 +306,14 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
         const order = await api(`/api/orders/${orderId}`, { token: orderToken });
         const savedReceipt = { id: order.id, token: orderToken };
         sessionStorage.setItem('receipt', JSON.stringify(savedReceipt));
-        trackingPage({ api, mount, money, escape, receipt: savedReceipt, notify, refresh });
+        trackingPage({ api, mount, money, escape, receipt: savedReceipt, notify, refresh, paymentMode });
       } catch (err) {
         notify(err.message || 'Could not find order. Please verify your Order ID and secret token.');
       }
     });
     return;
   }
-  const order = await api(`/api/orders/${receipt.id}`, { token: receipt.token });
+  const order = initialOrder?.id === receipt.id ? initialOrder : await api(`/api/orders/${receipt.id}`, { token: receipt.token });
   const labels = {
     awaiting_payment: 'Waiting for payment',
     queued: 'Ready in print queue',
@@ -841,56 +335,30 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
     { key: 'completed', label: 'Ready', done: order.status === 'completed' }
   ];
 
+  const refundStatus = {
+    requested: 'The shop requested a refund. It is awaiting review.',
+    submitting: 'The refund is being submitted to Razorpay.',
+    pending: 'Razorpay is processing your refund.',
+    processed: 'Razorpay confirmed your refund.',
+    rejected: 'The refund request was declined. Contact the shop for details.',
+    failed: 'Razorpay could not complete this refund. Contact the shop.',
+    review: 'The shop is checking your refund with Razorpay.'
+  }[order.refund_status];
   let payment = '';
   if (order.method === 'upi' && order.status === 'awaiting_payment') {
-    const upi = await api(`/api/orders/${receipt.id}/upi`, { token: receipt.token });
-    const formattedAmount = (order.amount / 100).toFixed(2);
-    payment = `<section class="panel upi-card">
-      <h2>Pay ${money(order.amount)} directly to the shop</h2>
-      <p class="muted">Pay using the shop’s dynamic UPI QR or choose your payment app below. The exact amount and order reference are prefilled.</p>
-      
-      <p>Pay to <strong>${escape(upi.payee)}</strong><br><span class="muted">${escape(upi.upi_id)}</span></p>
-      <div class="upi-qr-wrap"><img class="payment-qr" src="${upi.image}" alt="UPI payment QR for ${escape(upi.payee)}"></div>
-      
-      <div class="upi-app-selection">
-        <strong>Open directly in your payment app:</strong>
-        <div class="upi-app-grid">
-          <a class="upi-app-btn phonepe" href="${escape(upi.apps?.phonepe || upi.uri)}" target="_blank" rel="noopener">
-            📱 PhonePe
-          </a>
-          <a class="upi-app-btn gpay" href="${escape(upi.apps?.gpay || upi.uri)}" target="_blank" rel="noopener">
-            🌐 Google Pay
-          </a>
-          <a class="upi-app-btn paytm" href="${escape(upi.apps?.paytm || upi.uri)}" target="_blank" rel="noopener">
-            💳 Paytm
-          </a>
-          <a class="upi-app-btn bhim" href="${escape(upi.apps?.bhim || upi.uri)}" target="_blank" rel="noopener">
-            🏦 BHIM / UPI
-          </a>
-        </div>
-      </div>
-
-      <div class="copy-actions-row">
-        <button class="secondary small copy-upi-btn" data-copy="${escape(upi.upi_id)}">📋 Copy UPI ID</button>
-        <button class="secondary small copy-amount-btn" data-copy="${escape(formattedAmount)}">📋 Copy ₹${formattedAmount}</button>
-      </div>
-
-      <p class="muted small" style="margin-top: 14px;">Once payment is credited, the shop confirms it and printing starts immediately.</p>
-      <form id="upi-reference">
-        <label class="field">After paying, enter the 12-digit UPI reference number:
-          <input name="reference" inputmode="numeric" maxlength="12" pattern="[0-9]{12}" value="${escape(upi.reference || '')}" placeholder="e.g. 328901234567" required>
-        </label>
-        <button class="primary wide">Share payment reference →</button>
-      </form>
+    payment = `<section class="panel spaced">
+      <h2>Direct UPI order</h2>
+      <p class="muted">Contact the shop about this order. If you already paid, ask the shop to verify the credit before paying again.</p>
     </section>`;
   } else if (order.method === 'online' && order.status === 'awaiting_payment') {
     payment = `<section class="panel online-pay-card">
-      <span class="online-pay-badge">Instant Verification</span>
-      <h2>Pay ${money(order.amount)} Online</h2>
-      <p class="muted">Pay securely using Google Pay, PhonePe, Paytm, Cards, or Netbanking. Once confirmed by the gateway, your document enters the print queue automatically.</p>
-      <button id="pay-online-btn" class="primary wide" style="margin-top: 12px; font-size: 1.05rem;">
-        💳 Pay ${money(order.amount)} Online Now →
-      </button>
+      ${paymentMode === 'test' ? '<span class="online-pay-badge">Razorpay Test Mode</span>' : ''}
+      <h2>Razorpay Checkout</h2>
+      ${order.payment_attempt_failed ? '<p class="notice-inline" role="status">A payment attempt did not go through. You can retry here. If money was debited, check this receipt before paying again.</p>' : ''}
+      ${paymentMode === 'disabled'
+        ? '<p class="muted">Online checkout is currently unavailable. If you already paid, check this receipt again or contact the shop.</p>'
+        : `<p class="muted">${paymentMode === 'test' ? 'Use Razorpay’s test UPI or card details. No real money is charged.' : 'Pay via UPI (GPay, PhonePe, Paytm, QR), card, or netbanking. Printing starts automatically as soon as payment completes.'}</p>
+           <button id="pay-online-btn" type="button" class="primary wide">Pay ${money(order.amount)} with Razorpay UPI / Card</button>`}
       <p class="inline-error" id="online-pay-error" role="alert"></p>
     </section>`;
   }
@@ -948,6 +416,10 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
         </div>
       ` : ''}
 
+      ${refundStatus || order.refunded_amount ? `<div class="notice-inline" role="status">
+        ${refundStatus ? `<p>${refundStatus}</p>` : ''}
+        ${order.refunded_amount ? `<p>Refund confirmed via Razorpay: <strong>${money(order.refunded_amount)}</strong> to the original payment method.</p>` : ''}
+      </div>` : ''}
       <div class="tracking-actions">
         <button id="refresh" class="secondary">${icon('refresh')} Refresh status</button>
       </div>
@@ -957,40 +429,79 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
   </main>`);
 
   document.querySelector('#refresh').onclick = refresh;
-  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh);
-
-  document.querySelector('.copy-upi-btn')?.addEventListener('click', e => {
-    navigator.clipboard.writeText(e.target.dataset.copy);
-    e.target.textContent = '✓ UPI ID Copied!';
-    setTimeout(() => e.target.textContent = '📋 Copy UPI ID', 2000);
-  });
-
-  document.querySelector('.copy-amount-btn')?.addEventListener('click', e => {
-    navigator.clipboard.writeText(e.target.dataset.copy);
-    e.target.textContent = '✓ Amount Copied!';
-    setTimeout(() => e.target.textContent = `📋 Copy ₹${e.target.dataset.copy}`, 2000);
-  });
+  const streamAbort = typeof AbortController === 'function' ? new AbortController() : null;
+  let streamConnected = false;
+  if (streamAbort && typeof fetch === 'function' && typeof TextDecoder === 'function' && !['completed', 'expired', 'cancelled'].includes(order.status)) {
+    (async () => {
+      try {
+        const res = await fetch(`/api/orders/${receipt.id}/stream`, {
+          headers: { Authorization: `Bearer ${receipt.token}` },
+          signal: streamAbort.signal
+        });
+        if (!res.ok || !res.body) return;
+        streamConnected = true;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        while (!streamAbort.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            if (frame.includes('event: order')) {
+              void refresh();
+            }
+          }
+        }
+      } catch {}
+    })();
+  }
+  watchUpdates(() => api(`/api/orders/${receipt.id}`, { token: receipt.token }), order, refresh, streamConnected ? 15000 : 5000, { onStop: () => streamAbort?.abort() });
 
   const payOnlineBtn = document.querySelector('#pay-online-btn');
   if (payOnlineBtn) {
-    payOnlineBtn.onclick = async () => {
+    const errorEl = document.querySelector('#online-pay-error');
+    const payLabel = payOnlineBtn.textContent.trim();
+
+    async function verifyPayment(body) {
       payOnlineBtn.disabled = true;
-      payOnlineBtn.textContent = 'Loading checkout...';
-      const errorEl = document.querySelector('#online-pay-error');
-      if (errorEl) errorEl.textContent = '';
+      payOnlineBtn.textContent = 'Verifying payment…';
+      errorEl.textContent = '';
+      try {
+        for (const delay of [0, 600, 1200, 2500]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          const result = await api(`/api/orders/${receipt.id}/payment/verify`, { method: 'POST', token: receipt.token, body });
+          if (result.verified) {
+            notify(result.status === 'payment_review' ? 'Payment verified. Contact the shop for help with this order.' : 'Payment verified! Your document has been sent to the printer automatically.');
+            refresh();
+            return;
+          }
+        }
+        errorEl.textContent = 'Razorpay is still confirming this payment. Check again shortly.';
+      } catch (error) {
+        errorEl.textContent = error.message;
+      }
+      payOnlineBtn.disabled = false;
+      payOnlineBtn.textContent = 'Check payment status';
+      payOnlineBtn.onclick = () => verifyPayment(body);
+    }
+
+    const startCheckout = async () => {
+      payOnlineBtn.disabled = true;
+      payOnlineBtn.textContent = 'Opening Razorpay…';
+      errorEl.textContent = '';
 
       try {
-        const orderData = await api(`/api/orders/${receipt.id}/payment`, { method: 'POST', token: receipt.token });
-
-        if (!window.Razorpay) {
-          await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-            script.onload = resolve;
-            script.onerror = () => reject(new Error('Failed to load online payment gateway. Please check internet connection.'));
-            document.head.appendChild(script);
-          });
-        }
+        const preloaded = initialPaymentData;
+        initialPaymentData = null;
+        const payPromise = preloaded
+          ? Promise.resolve(preloaded)
+          : api(`/api/orders/${receipt.id}/payment`, { method: 'POST', token: receipt.token });
+        const orderData = window.Razorpay
+          ? await payPromise
+          : (await Promise.all([payPromise, ensureRazorpayLoaded()]))[0];
 
         const rzp = new window.Razorpay({
           key: orderData.key,
@@ -999,58 +510,35 @@ export async function trackingPage({ api, mount, money, escape, receipt, notify,
           name: 'SmartPrint',
           description: `Order #${receipt.id.slice(0, 8).toUpperCase()}`,
           order_id: orderData.order_id,
-          handler: async response => {
-            payOnlineBtn.textContent = 'Verifying payment...';
-            try {
-              await api(`/api/orders/${receipt.id}/payment/verify`, {
-                method: 'POST',
-                token: receipt.token,
-                body: {
-                  razorpay_payment_id: response.razorpay_payment_id,
-                  razorpay_order_id: response.razorpay_order_id,
-                  razorpay_signature: response.razorpay_signature
-                }
-              });
-              notify('✅ Payment verified! Your document is queued for printing.');
-              refresh();
-            } catch (vErr) {
-              if (errorEl) errorEl.textContent = 'Payment received by gateway, awaiting server confirmation: ' + vErr.message;
-              refresh();
-            }
-          },
+          handler: response => verifyPayment({
+            razorpay_payment_id: response.razorpay_payment_id,
+            razorpay_order_id: response.razorpay_order_id,
+            razorpay_signature: response.razorpay_signature
+          }),
           modal: {
             ondismiss: () => {
               payOnlineBtn.disabled = false;
-              payOnlineBtn.textContent = `💳 Pay ${money(order.amount)} Online Now →`;
+              payOnlineBtn.textContent = payLabel;
             }
           }
         });
-        rzp.open();
+        if (payOnlineBtn.isConnected) rzp.open();
       } catch (err) {
-        if (errorEl) errorEl.textContent = err.message || 'Could not initiate online payment.';
+        errorEl.textContent = err.message || 'Could not initiate online payment.';
         payOnlineBtn.disabled = false;
-        payOnlineBtn.textContent = `💳 Pay ${money(order.amount)} Online Now →`;
+        payOnlineBtn.textContent = payLabel;
       }
     };
+    payOnlineBtn.onclick = startCheckout;
+    if (openCheckout) void startCheckout();
   }
-
-  document.querySelector('#upi-reference')?.addEventListener('submit', async event => {
-    event.preventDefault();
-    event.submitter.disabled = true;
-    try {
-      const result = await api(`/api/orders/${receipt.id}/upi`, { method: 'POST', token: receipt.token, body: { reference: new FormData(event.target).get('reference') } });
-      notify(result.message);
-    } catch(error) {
-      notify(error.message);
-    } finally {
-      event.submitter.disabled = false;
-    }
-  });
 }
-export async function accountPage({ api, workspace, notify, admin, onSignedOut, escape }) {
+export async function accountPage({ api, workspace, notify, admin, onSignedOut, escape, signal }) {
   const esc = escape || (v => String(v ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch])));
   let status = { totp: false, enabledAt: null, passkeys: [] };
-  try { status = await api('/api/auth/mfa/status'); } catch {}
+  try {
+    status = await swrLoad('account:mfa-status', () => api('/api/auth/mfa/status', { signal }), { maxAgeMs: 25000, signal });
+  } catch {}
   const hasTotp = Boolean(status.totp);
   const passkeys = Array.isArray(status.passkeys) ? status.passkeys : [];
 

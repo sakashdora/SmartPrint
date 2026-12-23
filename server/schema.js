@@ -1,9 +1,9 @@
 export const schema = `
-CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer')), status TEXT NOT NULL DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','admin','customer','field_worker')), status TEXT NOT NULL DEFAULT 'active', terms_accepted_at TEXT, terms_version TEXT);
 CREATE TABLE IF NOT EXISTS shops (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id), slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, location TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', bw INTEGER NOT NULL DEFAULT 200 CHECK(bw > 0), color INTEGER NOT NULL DEFAULT 1000 CHECK(color > 0), version INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, expires TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, expires TEXT NOT NULL, object_key TEXT, byte_size INTEGER);
 CREATE TABLE IF NOT EXISTS quotes (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, version INTEGER NOT NULL, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, payment TEXT NOT NULL DEFAULT 'pending', status TEXT NOT NULL DEFAULT 'awaiting_payment', created TEXT NOT NULL, deleted_at TEXT, provider_order TEXT UNIQUE, file_name TEXT DEFAULT 'document.pdf', priority INTEGER DEFAULT 0, target_device_id TEXT);
+CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), document_id TEXT NOT NULL, token TEXT NOT NULL, options TEXT NOT NULL, pages INTEGER NOT NULL, sides INTEGER NOT NULL, sheets INTEGER NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, payment TEXT NOT NULL DEFAULT 'pending', status TEXT NOT NULL DEFAULT 'awaiting_payment', created TEXT NOT NULL, deleted_at TEXT, completed_at TEXT, provider_order TEXT UNIQUE, file_name TEXT DEFAULT 'document.pdf', priority INTEGER DEFAULT 0, target_device_id TEXT);
 CREATE TABLE IF NOT EXISTS transactions (id TEXT PRIMARY KEY, order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), shop_id TEXT NOT NULL REFERENCES shops(id), amount INTEGER NOT NULL, method TEXT NOT NULL, reference TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, created TEXT NOT NULL);
@@ -14,15 +14,149 @@ CREATE TABLE IF NOT EXISTS rate_limits (id TEXT PRIMARY KEY, count INTEGER NOT N
 CREATE TABLE IF NOT EXISTS mfa (user_id TEXT PRIMARY KEY REFERENCES users(id), payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, last_step BIGINT NOT NULL DEFAULT -1, recovery_codes TEXT DEFAULT '[]', created TEXT);
 CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, public_key BYTEA NOT NULL, counter BIGINT NOT NULL DEFAULT 0, device_type TEXT, backed_up INTEGER DEFAULT 0, transports TEXT, created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
-CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1, heartbeat TEXT, color INTEGER NOT NULL DEFAULT 0, duplex INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, paused_note TEXT, cap_source TEXT, connector_id TEXT, connector_version TEXT, machine_name TEXT, windows_queue_name TEXT, driver_name TEXT, port_name TEXT, connection_type TEXT, manufacturer TEXT, model TEXT, paper_sizes TEXT, resolution INTEGER, is_default INTEGER NOT NULL DEFAULT 0, is_windows_default INTEGER NOT NULL DEFAULT 0, device_status TEXT, last_status_check TEXT, last_error TEXT, queue_depth INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, active INTEGER NOT NULL DEFAULT 1, heartbeat TEXT, color INTEGER NOT NULL DEFAULT 0, duplex INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0, paused_note TEXT, cap_source TEXT, health TEXT, health_detail TEXT, health_checked TEXT, health_source TEXT, det_color INTEGER, det_duplex INTEGER, det_at TEXT, port_name TEXT, driver_name TEXT, connection_type TEXT, is_default INTEGER NOT NULL DEFAULT 0, paper_sizes TEXT DEFAULT '[]', resolution_dpi INTEGER, machine_name TEXT, connector_id TEXT, connector_version TEXT, queue_jobs INTEGER DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS devices_shop_connector_active_name ON devices(shop_id, COALESCE(connector_id, ''), LOWER(name)) WHERE active=1;
+CREATE TABLE IF NOT EXISTS connectors (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), machine_id TEXT, machine_name TEXT, version TEXT, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')), token_hash TEXT UNIQUE, drivers_json TEXT DEFAULT '[]', last_heartbeat TEXT, last_scan TEXT, created TEXT NOT NULL, revoked_at TEXT);
+CREATE INDEX IF NOT EXISTS connectors_shop ON connectors(shop_id, status);
+CREATE TABLE IF NOT EXISTS connector_pairings (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token_hash TEXT NOT NULL UNIQUE, link_code TEXT, expires TEXT NOT NULL, used_at TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS connector_commands (
+  id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), connector_id TEXT NOT NULL REFERENCES connectors(id),
+  type TEXT NOT NULL CHECK(type IN ('scan','connect-printer','disconnect-printer','add-network-printer','set-default')),
+  payload TEXT NOT NULL DEFAULT '{}',
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','claimed','done','failed')),
+  result TEXT, error TEXT, created TEXT NOT NULL, expires TEXT NOT NULL, completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS connector_commands_due ON connector_commands(connector_id, state, created);
 CREATE TABLE IF NOT EXISTS print_leases (order_id TEXT PRIMARY KEY REFERENCES orders(id), device_id TEXT NOT NULL REFERENCES devices(id), token TEXT NOT NULL, expires TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'claimed', detail TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS refunds (order_id TEXT PRIMARY KEY REFERENCES orders(id), shop_id TEXT NOT NULL REFERENCES shops(id), amount INTEGER NOT NULL, method TEXT NOT NULL, state TEXT NOT NULL, reference TEXT, reason TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS shop_route_accounts (
+  shop_id TEXT NOT NULL REFERENCES shops(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  account_id TEXT NOT NULL, product_id TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  fee_bps INTEGER NOT NULL DEFAULT 0 CHECK(fee_bps>=0 AND fee_bps<10000),
+  verified_at TEXT NOT NULL, PRIMARY KEY(shop_id,mode), UNIQUE(mode,account_id)
+);
+CREATE TABLE IF NOT EXISTS order_gateway_finance (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  route_account_id TEXT, transfer_id TEXT UNIQUE, settlement_id TEXT, transfer_amount INTEGER,
+  transfer_state TEXT NOT NULL DEFAULT 'awaiting_capture', settlement_state TEXT, reversed_amount INTEGER NOT NULL DEFAULT 0,
+  release_requested_at TEXT, checked_at TEXT, next_check TEXT, review_reason TEXT
+);
+CREATE TABLE IF NOT EXISTS order_refund_requests (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), requested_by TEXT NOT NULL REFERENCES users(id),
+  state TEXT NOT NULL CHECK(state IN ('requested','rejected','submitting','pending','processed','failed','review')),
+  reason TEXT NOT NULL, provider_refund_id TEXT UNIQUE, created TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_refunds (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), amount INTEGER NOT NULL CHECK(amount > 0),
+  state TEXT NOT NULL CHECK(state IN ('pending','processed','failed')), updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_disputes (
+  id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), state TEXT NOT NULL, provider_timestamp BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_gateway_signals (
+  event_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_gateway_finance_due ON order_gateway_finance(mode,next_check);
+CREATE INDEX IF NOT EXISTS order_gateway_refunds_order ON order_gateway_refunds(order_id);
+CREATE INDEX IF NOT EXISTS order_gateway_disputes_order ON order_gateway_disputes(order_id);
+CREATE INDEX IF NOT EXISTS order_gateway_signals_payment ON order_gateway_signals(payment_id,created);
+CREATE TABLE IF NOT EXISTS shop_payout_requests (
+  id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  account_id TEXT NOT NULL, requested_by TEXT NOT NULL REFERENCES users(id), decided_by TEXT REFERENCES users(id),
+  decision TEXT NOT NULL DEFAULT 'requested' CHECK(decision IN ('requested','approved','declined')),
+  gross BIGINT NOT NULL CHECK(gross>0), fee BIGINT NOT NULL CHECK(fee>=0), net BIGINT NOT NULL CHECK(net>0 AND net=gross-fee),
+  created TEXT NOT NULL, decided_at TEXT, decision_reason TEXT,
+  transfer_reference TEXT, transferred_at TEXT, transferred_by TEXT REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS shop_payout_destinations (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  method TEXT NOT NULL CHECK(method IN ('upi','bank')),
+  upi_id TEXT,
+  account_holder TEXT,
+  bank_name TEXT,
+  account_number TEXT,
+  account_number_enc TEXT,
+  account_number_last4 TEXT,
+  ifsc TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop_payout_items (
+  payout_id TEXT NOT NULL REFERENCES shop_payout_requests(id), order_id TEXT NOT NULL REFERENCES orders(id),
+  gross INTEGER NOT NULL CHECK(gross>0), net INTEGER NOT NULL CHECK(net>0 AND net<=gross),
+  state TEXT NOT NULL CHECK(state IN ('reserved','sending','released','review','declined')),
+  next_attempt TEXT, error_message TEXT, PRIMARY KEY(payout_id,order_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shop_payout_one_reservation ON shop_payout_items(order_id) WHERE state<>'declined';
+CREATE INDEX IF NOT EXISTS shop_payout_by_shop ON shop_payout_requests(shop_id,created,id);
+CREATE INDEX IF NOT EXISTS shop_payout_due ON shop_payout_items(state,next_attempt);
+CREATE TABLE IF NOT EXISTS shop_finance_postings (
+  id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), order_id TEXT NOT NULL REFERENCES orders(id),
+  mode TEXT NOT NULL CHECK(mode IN ('test','live')), operation TEXT NOT NULL, source TEXT NOT NULL,
+  debit TEXT NOT NULL, credit TEXT NOT NULL CHECK(credit<>debit), amount BIGINT NOT NULL CHECK(amount>0),
+  created TEXT NOT NULL, UNIQUE(order_id,operation)
+);
+CREATE INDEX IF NOT EXISTS shop_finance_postings_statement ON shop_finance_postings(shop_id,mode,created,id);
+CREATE TABLE IF NOT EXISTS shop_fee_rules (
+  id TEXT PRIMARY KEY, shop_id TEXT REFERENCES shops(id), mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  percentage_bps INTEGER NOT NULL CHECK(percentage_bps>=0 AND percentage_bps<10000),
+  fixed_paise INTEGER NOT NULL CHECK(fixed_paise>=0), min_paise INTEGER NOT NULL CHECK(min_paise>=0),
+  max_paise INTEGER CHECK(max_paise>=min_paise), effective_at TEXT NOT NULL,
+  actor TEXT NOT NULL REFERENCES users(id), created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shop_fee_rules_current ON shop_fee_rules(mode,shop_id,effective_at);
+CREATE TABLE IF NOT EXISTS shop_settlement_policy (
+  mode TEXT PRIMARY KEY CHECK(mode IN ('test','live')),
+  settlement_days INTEGER NOT NULL DEFAULT 2 CHECK(settlement_days >= 0 AND settlement_days <= 30),
+  updated_at TEXT NOT NULL,
+  updated_by TEXT REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS shop_refund_amounts (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), receipt TEXT NOT NULL UNIQUE,
+  amount INTEGER NOT NULL CHECK(amount>0), prior_amount INTEGER NOT NULL CHECK(prior_amount>=0), created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop_fee_snapshots (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), rule_id TEXT REFERENCES shop_fee_rules(id),
+  gross INTEGER NOT NULL CHECK(gross>0), fee INTEGER NOT NULL CHECK(fee>=0),
+  net INTEGER NOT NULL CHECK(net>0 AND net=gross-fee), created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop_bank_reviews (
+  id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id),
+  mode TEXT NOT NULL CHECK(mode IN ('test','live')), requested_by TEXT NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL CHECK(status IN ('pending','verified','declined')),
+  account_id TEXT, product_id TEXT, requested_at TEXT NOT NULL,
+  reviewed_by TEXT REFERENCES users(id), reviewed_at TEXT, reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shop_bank_review_pending ON shop_bank_reviews(shop_id,mode) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS shop_payout_holds (
+  payout_id TEXT PRIMARY KEY REFERENCES shop_payout_requests(id), reason TEXT NOT NULL,
+  actor TEXT NOT NULL REFERENCES users(id), created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shop_bank_settlement_evidence (
+  settlement_id TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('test','live')),
+  scope TEXT NOT NULL CHECK(scope IN ('shop','company')),
+  utr TEXT NOT NULL, amount BIGINT NOT NULL CHECK(amount>0), credited_on TEXT NOT NULL,
+  actor TEXT NOT NULL REFERENCES users(id), created TEXT NOT NULL, PRIMARY KEY(mode,scope,settlement_id)
+);
+CREATE TABLE IF NOT EXISTS shop_checkout_buyers (
+  order_id TEXT PRIMARY KEY REFERENCES orders(id), user_id TEXT NOT NULL REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS shop_reconciliation_runs (
+  mode TEXT NOT NULL CHECK(mode IN ('test','live')), day TEXT NOT NULL,
+  cursor INTEGER NOT NULL DEFAULT 0 CHECK(cursor>=0), next_check TEXT,
+  completed_at TEXT, error TEXT, PRIMARY KEY(mode,day)
+);
+CREATE TABLE IF NOT EXISTS shop_reconciliation_items (
+  mode TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, provider_id TEXT NOT NULL, settlement_id TEXT NOT NULL,
+  amount BIGINT NOT NULL CHECK(amount>=0), fee BIGINT NOT NULL CHECK(fee>=0), tax BIGINT NOT NULL CHECK(tax>=0),
+  PRIMARY KEY(mode,day,kind,provider_id,settlement_id),
+  FOREIGN KEY(mode,day) REFERENCES shop_reconciliation_runs(mode,day)
+);
 CREATE TABLE IF NOT EXISTS worker_status (id TEXT PRIMARY KEY, last_success TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
 CREATE TABLE IF NOT EXISTS shop_payments (shop_id TEXT PRIMARY KEY REFERENCES shops(id), upi_id TEXT NOT NULL, payee TEXT NOT NULL, qr_image TEXT);
 CREATE TABLE IF NOT EXISTS upi_receipts (order_id TEXT PRIMARY KEY REFERENCES orders(id), upi_id TEXT NOT NULL, payee TEXT NOT NULL, reference TEXT, reported_at TEXT);
 CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, expires TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS upload_chunks (upload_id TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE, part INTEGER NOT NULL, payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(upload_id,part));
+CREATE TABLE IF NOT EXISTS upload_chunks (upload_id TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE, part INTEGER NOT NULL, payload BYTEA NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, object_key TEXT, PRIMARY KEY(upload_id,part));
 CREATE TABLE IF NOT EXISTS preparations (id TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id), token TEXT NOT NULL, files TEXT NOT NULL, options TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', device_id TEXT, expires TEXT NOT NULL, created TEXT NOT NULL, error TEXT);
 CREATE INDEX IF NOT EXISTS transactions_shop ON transactions(shop_id,created,id);
 CREATE INDEX IF NOT EXISTS refunds_shop ON refunds(shop_id);
@@ -44,6 +178,7 @@ CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS orders_shop_status ON orders(shop_id, status);
 CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS audit_created ON audit(created);
+CREATE INDEX IF NOT EXISTS audit_finance_target ON audit(target,action);
 CREATE INDEX IF NOT EXISTS orders_created ON orders(created);
 CREATE INDEX IF NOT EXISTS quotes_expires ON quotes(expires);
 CREATE INDEX IF NOT EXISTS leases_expires ON print_leases(expires, state);
@@ -104,4 +239,69 @@ CREATE TABLE IF NOT EXISTS departments (id TEXT PRIMARY KEY, org_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS pool_departments (pool_id TEXT NOT NULL REFERENCES printer_pools(id), department_id TEXT NOT NULL REFERENCES departments(id), PRIMARY KEY(pool_id, department_id));
 CREATE TABLE IF NOT EXISTS edu_profiles (user_id TEXT PRIMARY KEY REFERENCES users(id), org_id TEXT NOT NULL REFERENCES organizations(id), kind TEXT NOT NULL CHECK(kind IN ('staff','student')), college_id TEXT NOT NULL, name TEXT NOT NULL, department_id TEXT REFERENCES departments(id), campus_id TEXT REFERENCES campuses(id), status TEXT NOT NULL DEFAULT 'invited' CHECK(status IN ('invited','active','suspended','graduated')), created TEXT NOT NULL, UNIQUE(org_id, kind, college_id));
 CREATE INDEX IF NOT EXISTS edu_profiles_org ON edu_profiles(org_id, kind, department_id);
+CREATE TABLE IF NOT EXISTS field_worker_profiles (
+  user_id TEXT PRIMARY KEY REFERENCES users(id),
+  full_name TEXT NOT NULL,
+  phone TEXT,
+  region TEXT,
+  created_by TEXT REFERENCES users(id),
+  created TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS field_worker_shops (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  worker_id TEXT NOT NULL REFERENCES users(id),
+  assigned_by TEXT NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','paused')),
+  notes TEXT,
+  assigned_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS field_worker_shops_worker ON field_worker_shops(worker_id, status);
+CREATE TABLE IF NOT EXISTS shop_onboarding_progress (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  worker_id TEXT REFERENCES users(id),
+  pricing_configured_at TEXT,
+  connector_paired_at TEXT,
+  printer_connected_at TEXT,
+  test_print_status TEXT NOT NULL DEFAULT 'pending' CHECK(test_print_status IN ('pending','queued','passed','failed')),
+  test_print_order_id TEXT,
+  test_print_device_id TEXT,
+  test_print_at TEXT,
+  razorpay_test_status TEXT NOT NULL DEFAULT 'pending' CHECK(razorpay_test_status IN ('pending','created','passed','failed')),
+  razorpay_test_order_id TEXT,
+  razorpay_payment_id TEXT,
+  razorpay_mode TEXT,
+  razorpay_tested_at TEXT,
+  payout_ready INTEGER NOT NULL DEFAULT 0,
+  payout_checked_at TEXT,
+  submitted_at TEXT,
+  approved_at TEXT,
+  approved_by TEXT REFERENCES users(id),
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shop_onboarding_worker ON shop_onboarding_progress(worker_id, updated_at);
+CREATE TABLE IF NOT EXISTS field_worker_activity (
+  id TEXT PRIMARY KEY,
+  worker_id TEXT NOT NULL REFERENCES users(id),
+  shop_id TEXT REFERENCES shops(id),
+  step_key TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT,
+  created TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS field_activity_worker ON field_worker_activity(worker_id, created);
+CREATE INDEX IF NOT EXISTS field_activity_shop ON field_worker_activity(shop_id, created);
+CREATE INDEX IF NOT EXISTS field_worker_shops_shop ON field_worker_shops(shop_id, status);
+CREATE INDEX IF NOT EXISTS connectors_shop_created ON connectors(shop_id, created);
+CREATE INDEX IF NOT EXISTS notifications_shop_unread ON notifications(shop_id, is_read, created);
+CREATE TABLE IF NOT EXISTS shop_print_stations (
+  shop_id TEXT PRIMARY KEY REFERENCES shops(id),
+  mode TEXT NOT NULL DEFAULT 'auto' CHECK(mode IN ('auto','browser','email','connector')),
+  station_heartbeat TEXT,
+  station_color INTEGER NOT NULL DEFAULT 0,
+  station_duplex INTEGER NOT NULL DEFAULT 0,
+  printer_email TEXT,
+  updated_at TEXT NOT NULL
+);
 `;

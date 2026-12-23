@@ -46,7 +46,7 @@ test('cash lifecycle, tenant isolation, quote replay, deletion and expiry', asyn
   const path = `/api/owner/orders/${order.body.id}`;
   assert.equal((await request(path + '/start', { method: 'POST', cookie: owner.cookie })).status, 409);
   assert.equal((await request(`/api/orders/${order.body.id}`, { token: 'bad' })).status, 404);
-  const other = await request('/api/auth/register', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test', name: 'Another Shop', location: 'Another road' } }); assert.equal(other.status, 201);
+  const other = await request('/api/auth/register', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test', name: 'Another Shop', location: 'Another road', acceptTerms: true } }); assert.equal(other.status, 201);
   const loginOther = await request('/api/auth/login', { method: 'POST', body: { email: 'other@example.com', password: 'long-password-test' } });
   assert.equal((await request(path + '/cash', { method: 'POST', cookie: loginOther.cookie })).status, 404);
   assert.equal((await request(path + '/cash', { method: 'POST', cookie: owner.cookie })).status, 200);
@@ -67,13 +67,19 @@ test('cash lifecycle, tenant isolation, quote replay, deletion and expiry', asyn
   assert.equal((await request(`/api/shops/${pending.slug}`)).status, 200);
   await db.query("INSERT INTO documents (id,shop_id,payload,iv,tag,expires) VALUES ('expired','shop-demo',$1,'x','x','2000-01-01')", [Buffer.from('test')]);
   await service.cleanup(); assert.equal((await db.query("SELECT id FROM documents WHERE id='expired'")).length, 0);
-  process.env.RAZORPAY_WEBHOOK_SECRET = 'test-only-webhook-secret';
-  t.after(() => delete process.env.RAZORPAY_WEBHOOK_SECRET);
+  process.env.RAZORPAY_KEY_SECRET = 'test-only-api-secret';
+  t.after(() => {
+    delete process.env.RAZORPAY_KEY_SECRET;
+    delete process.env.RAZORPAY_WEBHOOK_SECRET;
+  });
   await db.query("INSERT INTO orders (id,shop_id,document_id,token,options,pages,sides,sheets,amount,method,status,created,provider_order) VALUES ('online-test','shop-demo','expired','none','{}',1,1,1,200,'online','expired','2026-01-01','order_test')");
-  async function webhook(amount, eventId, valid = true, providerOrder = 'order_test') {
+  async function webhook(amount, eventId, valid = true, providerOrder = 'order_test', signingSecret = process.env.RAZORPAY_WEBHOOK_SECRET) {
     const body = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_test', order_id: providerOrder, status: 'captured', currency: 'INR', amount } } } });
-    return fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-razorpay-event-id': eventId, 'x-razorpay-signature': valid ? createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(body).digest('hex') : 'bad' }, body });
+    return fetch(base + '/api/payments/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-razorpay-event-id': eventId, 'x-razorpay-signature': valid ? createHmac('sha256', signingSecret).update(body).digest('hex') : 'bad' }, body });
   }
+  assert.equal((await webhook(200, 'event-missing-secret', true, 'order_test', process.env.RAZORPAY_KEY_SECRET)).status, 503);
+  process.env.RAZORPAY_WEBHOOK_SECRET = 'test-only-webhook-secret';
+  assert.equal((await webhook(200, 'event-api-signature', true, 'order_test', process.env.RAZORPAY_KEY_SECRET)).status, 401);
   assert.equal((await webhook(200, 'event-bad', false)).status, 401);
   assert.equal((await webhook(100, 'event-mismatch')).status, 409);
   assert.equal((await webhook(200, 'event-captured')).status, 200);

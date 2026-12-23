@@ -14,13 +14,19 @@ export function configuration() {
       rawUrl = `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`;
     } else if (process.env.RAILWAY_STATIC_URL) {
       rawUrl = `https://${process.env.RAILWAY_STATIC_URL}`;
+    } else if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+      rawUrl = `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
     } else if (process.env.VERCEL_URL) {
       rawUrl = `https://${process.env.VERCEL_URL}`;
+    } else if (process.env.CF_PAGES_URL) {
+      rawUrl = `https://${process.env.CF_PAGES_URL}`;
+    } else if (process.env.CLOUDFLARE_TUNNEL_URL) {
+      rawUrl = process.env.CLOUDFLARE_TUNNEL_URL;
     }
   }
 
   if (!rawUrl) {
-    const defaultHost = process.env.RENDER_EXTERNAL_HOSTNAME || process.env.KOYEB_PUBLIC_DOMAIN || process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || process.env.VERCEL_URL;
+    const defaultHost = process.env.RENDER_EXTERNAL_HOSTNAME || process.env.KOYEB_PUBLIC_DOMAIN || process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL || process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || process.env.CF_PAGES_URL;
     rawUrl = production ? (defaultHost ? `https://${defaultHost}` : (process.env.RENDER_EXTERNAL_URL || 'https://smartprint.onrender.com')) : 'http://localhost:3000';
   }
 
@@ -60,22 +66,26 @@ export function configuration() {
     } catch {}
   }
   const settlement = process.env.PAYMENT_SETTLEMENT_MODE || 'single_merchant';
+  const route = settlement === 'razorpay_route';
   const keyId = process.env.RAZORPAY_KEY_ID || '';
-  const isLiveKey = keyId.startsWith('rzp_live');
+  const keyMode = /^rzp_(live|test)_[a-zA-Z0-9_]+$/.exec(keyId)?.[1];
+  const isLiveKey = keyMode === 'live';
   const liveAuthorized = process.env.RAZORPAY_LIVE_ENABLED === 'true';
+  const hasWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET);
 
   if (isLiveKey && !liveAuthorized) {
     console.warn('[Payments Security] Razorpay live key detected but RAZORPAY_LIVE_ENABLED is not true. Live payments remain disabled.');
   }
 
   const paymentsEnabled = Boolean(
-    keyId &&
+    keyMode &&
     process.env.RAZORPAY_KEY_SECRET &&
-    settlement === 'single_merchant' &&
+    (settlement === 'single_merchant' || route) &&
+    (!(production || isLiveKey || route) || hasWebhook) &&
     (!isLiveKey || liveAuthorized)
   );
 
   const paymentMode = paymentsEnabled ? (isLiveKey && liveAuthorized ? 'live' : 'test') : 'disabled';
-  return { production, origin, payments: paymentsEnabled, paymentMode };
+  return { production, origin, payments: paymentsEnabled, paymentMode, route };
 }
 
